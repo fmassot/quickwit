@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{info, instrument};
 
 use super::state::WeakIngesterState;
@@ -169,5 +170,58 @@ mod tests {
         // Once the strong reference is dropped, the task signals stop.
         drop(state);
         assert!(!task.run_once().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_close_idle_shards_uses_virtual_tokio_time() {
+        let cluster = create_cluster_for_test(
+            Vec::new(),
+            &[QuickwitService::Indexer.as_str()],
+            &ChitchatTransport::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        let (_temp_dir, state) = IngesterState::for_test(cluster).await;
+        let idle_shard_timeout = Duration::from_secs(600);
+        let mut task = CloseIdleShardsTask {
+            weak_state: state.weak(),
+            idle_shard_timeout,
+        };
+
+        let index_uid = IndexUid::for_test("test-index", 0);
+        let shard =
+            IngesterShard::builder(index_uid, "test-source".to_string(), ShardId::from(1)).build();
+        let queue_id = shard.queue_id();
+        state
+            .lock_partially("test")
+            .await
+            .unwrap()
+            .shards
+            .insert(queue_id.clone(), shard);
+
+        // Before advancing virtual time, the shard stays open.
+        assert!(task.run_once().await);
+        state
+            .lock_partially("test")
+            .await
+            .unwrap()
+            .shards
+            .get(&queue_id)
+            .unwrap()
+            .assert_is_open();
+
+        // Advancing virtual Tokio time past the timeout closes the shard without waiting in real
+        // time.
+        tokio::time::advance(idle_shard_timeout + Duration::from_secs(1)).await;
+        assert!(task.run_once().await);
+        state
+            .lock_partially("test")
+            .await
+            .unwrap()
+            .shards
+            .get(&queue_id)
+            .unwrap()
+            .assert_is_closed();
     }
 }

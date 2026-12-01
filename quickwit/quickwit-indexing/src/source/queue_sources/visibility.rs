@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
@@ -21,6 +21,7 @@ use quickwit_actors::{
     Actor, ActorContext, ActorExitStatus, ActorHandle, ActorState, Handler, Mailbox,
 };
 use serde_json::{Value as JsonValue, json};
+use tokio::time::Instant;
 
 use super::Queue;
 use crate::source::SourceContext;

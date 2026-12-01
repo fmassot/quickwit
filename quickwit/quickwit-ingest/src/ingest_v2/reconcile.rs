@@ -14,10 +14,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use quickwit_common::pretty::PrettyDisplay;
+use quickwit_common::rand::RngProvider;
 use quickwit_metrics::{counter, label_values};
 use quickwit_proto::control_plane::{
     ADVISE_RESET_SHARDS_V2, AdviseResetShardsRequest, AdviseResetShardsResponse,
@@ -30,7 +31,7 @@ use quickwit_proto::types::{
 use rand::RngExt;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tracing::{error, info, instrument, warn};
 
 use super::models::IngesterShard;
@@ -54,6 +55,7 @@ pub(super) struct ReconcileShardsTask {
     control_plane: ControlPlaneServiceClient,
     weak_state: WeakIngesterState,
     notify: Arc<Notify>,
+    rng: RngProvider,
 }
 
 /// While ingesters own shards and the data on them, the control plane is the source of truth for
@@ -72,12 +74,14 @@ impl ReconcileShardsTask {
         control_plane: ControlPlaneServiceClient,
         weak_state: WeakIngesterState,
         notify: Arc<Notify>,
+        rng: RngProvider,
     ) -> JoinHandle<()> {
         let task = Self {
             self_node_id,
             control_plane,
             weak_state,
             notify,
+            rng,
         };
         tokio::spawn(task.run())
     }
@@ -96,7 +100,7 @@ impl ReconcileShardsTask {
                 error!("stopping reconcile shards task: {error}");
                 return;
             }
-            let jitter_secs: i64 = rand::rng().random_range(-5..=5);
+            let jitter_secs: i64 = self.rng.with_rng(|rng| rng.random_range(-5..=5));
             let interval =
                 Duration::from_secs((RECONCILE_SHARDS_INTERVAL_SECS + jitter_secs) as u64);
 
@@ -419,6 +423,7 @@ mod tests {
             control_plane: ControlPlaneServiceClient::from_mock(mock_control_plane),
             weak_state: state.weak(),
             notify: Arc::new(Notify::new()),
+            rng: RngProvider::os(),
         };
         task.run_once().await.unwrap();
 

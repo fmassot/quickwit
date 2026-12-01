@@ -13,13 +13,13 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use itertools::Itertools;
 use quickwit_cluster::GenerationId;
+use quickwit_common::rand::RngProvider;
 use quickwit_proto::ingest::Shard;
 use quickwit_proto::types::{AvailabilityZone, IndexId, IndexUid, NodeId, SourceId};
-use rand::rng;
 use rand::seq::IndexedRandom;
 
 use crate::IngesterPool;
@@ -65,7 +65,8 @@ impl IngesterNode {
 #[derive(Debug)]
 pub(super) struct RoutingEntry {
     pub index_uid: IndexUid,
-    pub nodes: HashMap<NodeId, IngesterNode>,
+    // BTreeMap keeps candidate iteration order deterministic under DST.
+    pub nodes: BTreeMap<NodeId, IngesterNode>,
     /// Whether this entry has been seeded from a control plane response. During a rolling
     /// deployment, Chitchat broadcasts from already-upgraded nodes may populate the table
     /// before the router ever asks the CP, causing it to miss old-version nodes. This flag
@@ -77,7 +78,7 @@ impl RoutingEntry {
     fn new(index_uid: IndexUid) -> Self {
         Self {
             index_uid,
-            nodes: HashMap::new(),
+            nodes: BTreeMap::new(),
             seeded_from_cp: false,
         }
     }
@@ -85,23 +86,30 @@ impl RoutingEntry {
 
 /// Given a slice of candidates, picks the better of two random choices.
 /// Higher capacity_score wins; tiebreak on more open_shard_count (more landing spots).
-fn power_of_two_choices<'a>(candidates: &[&'a IngesterNode]) -> &'a IngesterNode {
+fn power_of_two_choices<'a>(
+    candidates: &[&'a IngesterNode],
+    rng: &RngProvider,
+) -> &'a IngesterNode {
     debug_assert!(candidates.len() >= 2);
-    let mut iter = candidates.sample(&mut rng(), 2);
-    let (&a, &b) = (iter.next().unwrap(), iter.next().unwrap());
+    let (first, second) = rng.with_rng(|rng| {
+        let mut iter = candidates.sample(rng, 2);
+        (*iter.next().unwrap(), *iter.next().unwrap())
+    });
 
-    if (a.capacity_score, a.open_shard_count) >= (b.capacity_score, b.open_shard_count) {
-        a
+    if (first.capacity_score, first.open_shard_count)
+        >= (second.capacity_score, second.open_shard_count)
+    {
+        first
     } else {
-        b
+        second
     }
 }
 
-fn pick_from(candidates: Vec<&IngesterNode>) -> Option<&IngesterNode> {
+fn pick_from<'a>(candidates: Vec<&'a IngesterNode>, rng: &RngProvider) -> Option<&'a IngesterNode> {
     match candidates.len() {
         0 => None,
         1 => Some(candidates[0]),
-        _ => Some(power_of_two_choices(&candidates)),
+        _ => Some(power_of_two_choices(&candidates, rng)),
     }
 }
 
@@ -128,6 +136,7 @@ impl RoutingEntry {
         ingester_pool: &IngesterPool,
         unavailable_ingesters: &HashSet<NodeId>,
         self_availability_zone: &Option<AvailabilityZone>,
+        rng: &RngProvider,
     ) -> Option<&IngesterNode> {
         let (local_ingesters, remote_ingesters): (Vec<&IngesterNode>, Vec<&IngesterNode>) = self
             .nodes
@@ -140,7 +149,7 @@ impl RoutingEntry {
                 node_az == *self_availability_zone
             });
 
-        pick_from(local_ingesters).or_else(|| pick_from(remote_ingesters))
+        pick_from(local_ingesters, rng).or_else(|| pick_from(remote_ingesters, rng))
     }
 }
 
@@ -148,12 +157,19 @@ impl RoutingEntry {
 pub(super) struct RoutingTable {
     table: HashMap<(IndexId, SourceId), RoutingEntry>,
     self_availability_zone: Option<AvailabilityZone>,
+    rng: RngProvider,
 }
 
 impl RoutingTable {
+    #[cfg(test)]
     pub fn new(self_availability_zone: Option<AvailabilityZone>) -> Self {
+        Self::with_rng(self_availability_zone, RngProvider::os())
+    }
+
+    pub fn with_rng(self_availability_zone: Option<AvailabilityZone>, rng: RngProvider) -> Self {
         Self {
             self_availability_zone,
+            rng,
             ..Default::default()
         }
     }
@@ -171,6 +187,7 @@ impl RoutingTable {
             ingester_pool,
             unavailable_ingesters,
             &self.self_availability_zone,
+            &self.rng,
         )
     }
 
@@ -838,9 +855,10 @@ mod tests {
         };
         let candidates: Vec<&IngesterNode> = vec![&high, &mid, &low];
 
+        let rng = RngProvider::os();
         let mut high_wins = 0;
         for _ in 0..1000 {
-            if power_of_two_choices(&candidates).node_id == "high" {
+            if power_of_two_choices(&candidates, &rng).node_id == "high" {
                 high_wins += 1;
             }
         }
@@ -1111,5 +1129,50 @@ mod tests {
             .pick_node("test-index", "test-source", &pool, &HashSet::new())
             .unwrap();
         assert_eq!(picked.generation_id, GenerationId::from(2u64));
+    }
+
+    #[test]
+    fn test_routing_table_seeded_rng_is_deterministic() {
+        let build_table = |insert_order: &[&str]| {
+            let mut table = RoutingTable::with_rng(None, RngProvider::seeded(42));
+            let pool = IngesterPool::default();
+            for &node_name in insert_order {
+                let node_id = NodeId::from_str(node_name);
+                pool.insert(node_id.clone(), mocked_ingester_gen(None, 1));
+                table.apply_capacity_update(
+                    node_id,
+                    GenerationId::from(1u64),
+                    IndexUid::for_test("test-index", 0),
+                    "test-source".into(),
+                    5,
+                    2,
+                );
+            }
+            (table, pool)
+        };
+
+        let (table_a, pool_a) = build_table(&["node-1", "node-2", "node-3", "node-4"]);
+        let (table_b, pool_b) = build_table(&["node-4", "node-2", "node-1", "node-3"]);
+        let unavailable = HashSet::new();
+
+        let picks_a: Vec<NodeId> = (0..20)
+            .map(|_| {
+                table_a
+                    .pick_node("test-index", "test-source", &pool_a, &unavailable)
+                    .unwrap()
+                    .node_id
+                    .clone()
+            })
+            .collect();
+        let picks_b: Vec<NodeId> = (0..20)
+            .map(|_| {
+                table_b
+                    .pick_node("test-index", "test-source", &pool_b, &unavailable)
+                    .unwrap()
+                    .node_id
+                    .clone()
+            })
+            .collect();
+        assert_eq!(picks_a, picks_b);
     }
 }

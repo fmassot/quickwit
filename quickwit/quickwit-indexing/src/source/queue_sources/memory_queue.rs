@@ -15,11 +15,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::bail;
 use async_trait::async_trait;
 use quickwit_storage::OwnedBytes;
+use tokio::time::Instant;
 use ulid::Ulid;
 
 use super::Queue;

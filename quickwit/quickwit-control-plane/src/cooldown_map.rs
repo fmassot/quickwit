@@ -15,9 +15,10 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lru::LruCache;
+use tokio::time::Instant;
 
 /// A map that keeps track of a cooldown deadline for each of its keys.
 ///

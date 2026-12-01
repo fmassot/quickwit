@@ -749,6 +749,7 @@ pub async fn serve_quickwit_with_env(
         &event_broker,
         control_plane_client.clone(),
         ingester_pool,
+        serve_env.runtime_env.derive("ingest_v2"),
     )
     .await
     .context("failed to start ingest v2 service")?;
@@ -1204,6 +1205,7 @@ async fn setup_ingest_v2(
     event_broker: &EventBroker,
     control_plane: ControlPlaneServiceClient,
     ingester_pool: IngesterPool,
+    runtime_env: RuntimeEnv,
 ) -> anyhow::Result<(IngestRouter, IngestRouterServiceClient, Option<Ingester>)> {
     // Instantiate ingest router.
     let self_node_id: NodeId = cluster.self_node_id().to_owned();
@@ -1211,12 +1213,13 @@ async fn setup_ingest_v2(
 
     // Any node can serve ingest requests, so we always instantiate an ingest router.
     // TODO: I'm not sure that's such a good idea.
-    let ingest_router = IngestRouter::new(
+    let ingest_router = IngestRouter::new_with_env(
         self_node_id.clone(),
         control_plane.clone(),
         ingester_pool.clone(),
         event_broker.clone(),
         node_config.availability_zone.clone(),
+        runtime_env.derive("ingest_router"),
     );
     ingest_router.subscribe();
     setup_ingester_capacity_update_listener(cluster.clone(), event_broker.clone())
@@ -1243,7 +1246,7 @@ async fn setup_ingest_v2(
         fs::create_dir_all(&wal_dir_path)?;
 
         let idle_shard_timeout = get_idle_shard_timeout();
-        let ingester = Ingester::try_new(
+        let ingester = Ingester::try_new_with_env(
             cluster.clone(),
             control_plane,
             &wal_dir_path,
@@ -1251,6 +1254,7 @@ async fn setup_ingest_v2(
             node_config.ingest_api_config.max_queue_memory_usage,
             rate_limiter_settings,
             idle_shard_timeout,
+            runtime_env.derive("ingester"),
         )
         .await?;
         ingester.subscribe(event_broker);
