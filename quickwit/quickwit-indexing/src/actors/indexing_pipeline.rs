@@ -47,7 +47,7 @@ use crate::merge_policy::MergePolicy;
 use crate::metrics::{ACTOR_NAME, BACKPRESSURE_MICROS, INDEXING_PIPELINES};
 use crate::models::{IndexingStatistics, SharedPublishToken};
 use crate::source::{
-    AssignShards, Assignment, SourceActor, SourceRuntime, quickwit_supported_sources,
+    AssignShards, Assignment, SourceActor, SourceFactory, SourceRuntime, quickwit_supported_sources,
 };
 use crate::split_store::IndexingSplitStore;
 
@@ -124,6 +124,15 @@ pub struct IndexingPipeline {
     // can be re-sent to the source on respawn; the source adopts it as its publish token.
     indexing_plan_id: IndexingPlanId,
     publish_token: SharedPublishToken,
+    /// Optional custom source factory used by one-shot CLI tools (e.g. local Parquet bulk load).
+    /// Servers always leave this `None` and resolve sources via [`quickwit_supported_sources`].
+    custom_source_factory_opt: Option<Arc<dyn SourceFactory>>,
+    /// When true, any spawn or actor failure exits immediately with the root error instead of
+    /// scheduling a retry.
+    fail_fast: bool,
+    /// When true, [`DocProcessor`] aborts on the first invalid document before forwarding its
+    /// batch checkpoint downstream.
+    fail_on_invalid_doc: bool,
     _indexing_pipelines_gauge_guard: GaugeGuard,
 }
 
@@ -175,8 +184,31 @@ impl IndexingPipeline {
             shard_ids: Default::default(),
             indexing_plan_id: IndexingPlanId::new(),
             publish_token: SharedPublishToken::default(),
+            custom_source_factory_opt: None,
+            fail_fast: false,
+            fail_on_invalid_doc: false,
             _indexing_pipelines_gauge_guard: indexing_pipelines_gauge_guard,
         }
+    }
+
+    /// Overrides the source factory for this pipeline instead of resolving from
+    /// [`quickwit_supported_sources`].
+    pub fn with_source_factory(mut self, source_factory: Arc<dyn SourceFactory>) -> Self {
+        self.custom_source_factory_opt = Some(source_factory);
+        self
+    }
+
+    /// Exits immediately with the failing actor's error instead of respawning on failure.
+    pub fn with_fail_fast(mut self) -> Self {
+        self.fail_fast = true;
+        self
+    }
+
+    /// Fails the pipeline on the first invalid document instead of skipping it and advancing the
+    /// checkpoint.
+    pub fn with_fail_on_invalid_doc(mut self) -> Self {
+        self.fail_on_invalid_doc = true;
+        self
     }
 
     fn supervisables(&self) -> Vec<&dyn Supervisable> {
@@ -294,7 +326,12 @@ impl IndexingPipeline {
         match health {
             Health::Healthy => {}
             Health::FailureOrUnhealthy => {
-                self.terminate().await;
+                let failure_opt = self.terminate().await;
+                if self.fail_fast {
+                    return Err(failure_opt.unwrap_or_else(|| {
+                        anyhow::anyhow!("indexing pipeline became unhealthy").into()
+                    }));
+                }
                 let first_retry_delay = wait_duration_before_retry(0);
                 ctx.schedule_self_msg(first_retry_delay, Spawn { retry_count: 0 });
             }
@@ -422,7 +459,8 @@ impl IndexingPipeline {
             self.params.source_config.transform_config.clone(),
             self.params.source_config.input_format,
             self.params.fingerprinter_opt.clone(),
-        )?;
+        )?
+        .with_fail_on_invalid_doc(self.fail_on_invalid_doc);
         let (doc_processor_mailbox, doc_processor_handle) = ctx
             .spawn_actor()
             .set_backpressure_micros_counter(counter!(parent: BACKPRESSURE_MICROS, labels: [label_values!(ACTOR_NAME => "doc_processor")]))
@@ -439,9 +477,16 @@ impl IndexingPipeline {
             indexing_setting: self.params.indexing_settings.clone(),
             publish_token: self.publish_token.clone(),
         };
-        let source = ctx
-            .protect_future(quickwit_supported_sources().load_source(source_runtime))
-            .await?;
+        let source = match &self.custom_source_factory_opt {
+            Some(source_factory) => {
+                ctx.protect_future(source_factory.create_source(source_runtime))
+                    .await?
+            }
+            None => {
+                ctx.protect_future(quickwit_supported_sources().load_source(source_runtime))
+                    .await?
+            }
+        };
         let actor_source = SourceActor::new(source, doc_processor_mailbox);
         let (source_mailbox, source_handle) = ctx
             .spawn_actor()
@@ -472,17 +517,45 @@ impl IndexingPipeline {
         Ok(())
     }
 
-    async fn terminate(&mut self) {
+    async fn terminate(&mut self) -> Option<ActorExitStatus> {
         self.kill_switch.kill();
-        if let Some(handles) = self.handles_opt.take() {
-            tokio::join!(
-                handles.source_handle.kill(),
-                handles.indexer.kill(),
-                handles.packager.kill(),
-                handles.uploader.kill(),
-                handles.publisher.kill(),
-            );
-        }
+        let handles = self.handles_opt.take()?;
+        let (
+            (source_status, _),
+            (doc_processor_status, _),
+            (indexer_status, _),
+            (index_serializer_status, _),
+            (packager_status, _),
+            (uploader_status, _),
+            (sequencer_status, _),
+            (publisher_status, _),
+        ) = tokio::join!(
+            handles.source_handle.kill(),
+            handles.doc_processor.kill(),
+            handles.indexer.kill(),
+            handles.index_serializer.kill(),
+            handles.packager.kill(),
+            handles.uploader.kill(),
+            handles.sequencer.kill(),
+            handles.publisher.kill(),
+        );
+        [
+            source_status,
+            doc_processor_status,
+            indexer_status,
+            index_serializer_status,
+            packager_status,
+            uploader_status,
+            sequencer_status,
+            publisher_status,
+        ]
+        .into_iter()
+        .find(|status| {
+            matches!(
+                status,
+                ActorExitStatus::Failure(_) | ActorExitStatus::Panicked
+            )
+        })
     }
 }
 
@@ -520,6 +593,9 @@ impl Handler<Spawn> for IndexingPipeline {
             {
                 info!(error = ?spawn_error, "could not spawn pipeline, index might have been deleted");
                 return Err(ActorExitStatus::Success);
+            }
+            if self.fail_fast {
+                return Err(spawn_error.into());
             }
             let retry_delay = wait_duration_before_retry(spawn.retry_count + 1);
             error!(error = ?spawn_error, retry_count = spawn.retry_count, retry_delay = ?retry_delay, "error while spawning indexing pipeline, retrying after some time");

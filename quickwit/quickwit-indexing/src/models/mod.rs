@@ -39,6 +39,7 @@ pub use indexing_service_message::{
     DetachIndexingPipeline, DetachMergePipeline, ObservePipeline, SpawnPipeline,
 };
 pub use indexing_statistics::IndexingStatistics;
+pub(crate) use merge_planner_message::MergeCompleted;
 pub use merge_planner_message::NewSplits;
 pub use merge_scratch::MergeScratch;
 pub use merge_statistics::MergeStatistics;

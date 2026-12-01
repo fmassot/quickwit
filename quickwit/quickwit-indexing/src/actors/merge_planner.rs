@@ -25,14 +25,22 @@ use tantivy::Inventory;
 use time::OffsetDateTime;
 use tracing::{debug, warn};
 
+use super::merge_pipeline::{MergePipeline, MergePlannerIdle};
 use super::merge_scheduler_service::schedule_merge;
 use super::{MergeSchedulerService, MergeSplitDownloader};
 use crate::MergePolicy;
 use crate::merge_policy::MergeOperation;
-use crate::models::NewSplits;
+use crate::models::{MergeCompleted, NewSplits};
 
 #[derive(Debug)]
 pub(crate) struct RunFinalizeMergePolicyAndQuit;
+
+/// Requests a [`MergePlannerIdle`] notification once no merges are ongoing and the merge policy
+/// produces no further operations.
+#[derive(Debug)]
+pub(crate) struct NotifyWhenIdle {
+    pub reply_to: Mailbox<MergePipeline>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MergePartition {
@@ -90,6 +98,9 @@ pub struct MergePlanner {
     /// makes it possible to ignore messages that where emitted from the previous
     /// instantiation.
     incarnation_started_at: Instant,
+
+    /// Mailboxes waiting for all ongoing and cascading merges to finish.
+    idle_notifiers: Vec<Mailbox<MergePipeline>>,
 }
 
 #[async_trait]
@@ -174,6 +185,46 @@ impl Handler<NewSplits> for MergePlanner {
     }
 }
 
+#[async_trait]
+impl Handler<MergeCompleted> for MergePlanner {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        merge_completed: MergeCompleted,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        let MergeCompleted {
+            new_splits,
+            completed_merge,
+        } = merge_completed;
+        self.record_splits_if_necessary(new_splits);
+        // Drop the tracked operation only after recording its output splits, and then plan any
+        // cascading merges before checking whether the planner is idle.
+        drop(completed_merge);
+        self.send_merge_ops(false, ctx).await?;
+        self.recompute_known_splits_if_necessary();
+        self.notify_idle_if_settled(ctx).await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<NotifyWhenIdle> for MergePlanner {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        notify: NotifyWhenIdle,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        self.send_merge_ops(false, ctx).await?;
+        self.idle_notifiers.push(notify.reply_to);
+        self.notify_idle_if_settled(ctx).await;
+        Ok(())
+    }
+}
+
 impl MergePlanner {
     pub fn queue_capacity() -> QueueCapacity {
         // We cannot have a Queue capacity of 0 here because `try_send_self`
@@ -202,6 +253,7 @@ impl MergePlanner {
             ongoing_merge_operations_inventory: Inventory::default(),
 
             incarnation_started_at: Instant::now(),
+            idle_notifiers: Vec::new(),
         };
         merge_planner.record_splits_if_necessary(immature_splits);
         merge_planner
@@ -343,6 +395,17 @@ impl MergePlanner {
             .await?
         }
         Ok(())
+    }
+
+    async fn notify_idle_if_settled(&mut self, ctx: &ActorContext<Self>) {
+        if self.idle_notifiers.is_empty()
+            || !self.ongoing_merge_operations_inventory.list().is_empty()
+        {
+            return;
+        }
+        for reply_to in self.idle_notifiers.drain(..) {
+            let _ = ctx.send_message(&reply_to, MergePlannerIdle).await;
+        }
     }
 }
 
@@ -766,6 +829,159 @@ mod tests {
         let merge_tasks = merge_split_downloader_inbox.drain_for_test_typed::<MergeSource>();
         assert!(merge_tasks.is_empty());
 
+        universe.assert_quit().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_merge_planner_notify_when_idle_waits_for_cascading_merges() -> anyhow::Result<()>
+    {
+        use super::{MergeCompleted, MergePipeline, MergePlannerIdle, NotifyWhenIdle};
+
+        let node_id = NodeId::from_str("test-node");
+        let index_uid = IndexUid::new_with_random_ulid("test-index");
+        let source_id = "test-source".to_string();
+        let doc_mapping_uid = DocMappingUid::random();
+        let pipeline_id = MergePipelineId {
+            node_id,
+            index_uid: index_uid.clone(),
+            source_id,
+        };
+        let merge_policy = Arc::new(StableLogMergePolicy::new(
+            StableLogMergePolicyConfig {
+                min_level_num_docs: 1_000,
+                merge_factor: 2,
+                max_merge_factor: 2,
+                maturation_period: Duration::from_hours(1),
+            },
+            10_000,
+        ));
+        let universe = Universe::with_accelerated_time();
+        let (merge_split_downloader_mailbox, merge_split_downloader_inbox) =
+            universe.create_test_mailbox();
+        let (merge_pipeline_mailbox, merge_pipeline_inbox) =
+            universe.create_test_mailbox::<MergePipeline>();
+
+        let merge_planner = MergePlanner::new(
+            &pipeline_id,
+            Vec::new(),
+            merge_policy,
+            merge_split_downloader_mailbox,
+            universe.get_or_spawn_one(),
+        );
+        let (merge_planner_mailbox, merge_planner_handle) =
+            universe.spawn_builder().spawn(merge_planner);
+
+        // Send 4 splits of 1,000 docs each: round 1 merges (s1,s2)->s12 and (s3,s4)->s34,
+        // round 2 cascades (s12,s34)->s1234.
+        merge_planner_mailbox
+            .ask(NewSplits {
+                new_splits: vec![
+                    split_metadata_for_test(&index_uid, "s1", 0, doc_mapping_uid, 1_000, 0),
+                    split_metadata_for_test(&index_uid, "s2", 0, doc_mapping_uid, 1_000, 0),
+                    split_metadata_for_test(&index_uid, "s3", 0, doc_mapping_uid, 1_000, 0),
+                    split_metadata_for_test(&index_uid, "s4", 0, doc_mapping_uid, 1_000, 0),
+                ],
+            })
+            .await?;
+
+        merge_planner_mailbox
+            .ask(NotifyWhenIdle {
+                reply_to: merge_pipeline_mailbox,
+            })
+            .await?;
+
+        // Not idle while round 1 merges are in flight.
+        assert!(
+            merge_pipeline_inbox
+                .drain_for_test_typed::<MergePlannerIdle>()
+                .is_empty()
+        );
+
+        let MergeSource::Task(round1_task1) = merge_split_downloader_inbox
+            .recv_typed_message::<MergeSource>()
+            .await?
+        else {
+            panic!("expected MergeSource::Task");
+        };
+        let MergeSource::Task(round1_task2) = merge_split_downloader_inbox
+            .recv_typed_message::<MergeSource>()
+            .await?
+        else {
+            panic!("expected MergeSource::Task");
+        };
+
+        // Complete first round-1 merge -> still not idle.
+        merge_planner_mailbox
+            .ask(MergeCompleted {
+                new_splits: vec![split_metadata_for_test(
+                    &index_uid,
+                    "s12",
+                    0,
+                    doc_mapping_uid,
+                    2_000,
+                    1,
+                )],
+                completed_merge: round1_task1.merge_operation,
+            })
+            .await?;
+        assert!(
+            merge_pipeline_inbox
+                .drain_for_test_typed::<MergePlannerIdle>()
+                .is_empty()
+        );
+
+        // Complete second round-1 merge -> triggers cascading round-2 merge, still NOT idle!
+        merge_planner_mailbox
+            .ask(MergeCompleted {
+                new_splits: vec![split_metadata_for_test(
+                    &index_uid,
+                    "s34",
+                    0,
+                    doc_mapping_uid,
+                    2_000,
+                    1,
+                )],
+                completed_merge: round1_task2.merge_operation,
+            })
+            .await?;
+        assert!(
+            merge_pipeline_inbox
+                .drain_for_test_typed::<MergePlannerIdle>()
+                .is_empty()
+        );
+
+        let MergeSource::Task(round2_task) = merge_split_downloader_inbox
+            .recv_typed_message::<MergeSource>()
+            .await?
+        else {
+            panic!("expected cascading round-2 MergeSource::Task");
+        };
+        assert_eq!(round2_task.merge_operation.splits.len(), 2);
+
+        // Complete cascading round-2 merge -> now idle notification fires immediately!
+        merge_planner_mailbox
+            .ask(MergeCompleted {
+                new_splits: vec![split_metadata_for_test(
+                    &index_uid,
+                    "s1234",
+                    0,
+                    doc_mapping_uid,
+                    4_000,
+                    2,
+                )],
+                completed_merge: round2_task.merge_operation,
+            })
+            .await?;
+        assert_eq!(
+            merge_pipeline_inbox
+                .drain_for_test_typed::<MergePlannerIdle>()
+                .len(),
+            1
+        );
+
+        merge_planner_mailbox.send_message(Command::Quit).await?;
+        merge_planner_handle.join().await;
         universe.assert_quit().await;
         Ok(())
     }

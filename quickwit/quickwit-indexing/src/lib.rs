@@ -28,11 +28,15 @@ use tracing::info;
 
 use crate::actors::MergeSchedulerService;
 pub use crate::actors::{
-    FinishPendingMergesAndShutdownPipeline, IndexingError, IndexingPipeline,
-    IndexingPipelineParams, IndexingService, PublisherType, Sequencer, SplitsUpdateMailbox,
+    FinishAllMergesAndShutdownPipeline, FinishPendingMergesAndShutdownPipeline, IndexingError,
+    IndexingPipeline, IndexingPipelineParams, IndexingService, PublisherType, Sequencer,
+    SplitsUpdateMailbox,
 };
 pub use crate::controlled_directory::ControlledDirectory;
 use crate::docs_clustering::Fingerprinter;
+pub use crate::local_pipelines::{
+    LocalIndexingPipelines, LocalIndexingPipelinesConfig, spawn_local_indexing_pipelines,
+};
 use crate::models::IndexingStatistics;
 pub use crate::split_store::{
     IndexingSplitCache, IndexingSplitStore, SplitStoreQuota,
@@ -42,6 +46,7 @@ pub use crate::split_store::{
 pub mod actors;
 mod controlled_directory;
 pub mod docs_clustering;
+mod local_pipelines;
 pub mod merge_policy;
 mod metrics;
 pub mod models;

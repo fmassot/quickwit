@@ -413,6 +413,9 @@ pub struct DocProcessor {
     #[cfg(feature = "vrl")]
     transform_opt: Option<VrlProgram>,
     input_format: SourceInputFormat,
+    /// When true, the first invalid document terminates the actor with `ActorExitStatus::Failure`
+    /// before the batch's checkpoint delta is forwarded downstream.
+    fail_on_invalid_doc: bool,
 }
 
 impl DocProcessor {
@@ -441,7 +444,15 @@ impl DocProcessor {
                 .map(VrlProgram::try_from_transform_config)
                 .transpose()?,
             input_format,
+            fail_on_invalid_doc: false,
         })
+    }
+
+    /// Configures whether an invalid document should fail the actor immediately rather than being
+    /// skipped while advancing the checkpoint.
+    pub fn with_fail_on_invalid_doc(mut self, fail_on_invalid_doc: bool) -> Self {
+        self.fail_on_invalid_doc = fail_on_invalid_doc;
+        self
     }
 
     // Extract a timestamp from a tantivy document.
@@ -464,7 +475,11 @@ impl DocProcessor {
         Ok(Some(timestamp))
     }
 
-    fn process_raw_doc(&mut self, raw_doc: Bytes, processed_docs: &mut Vec<ProcessedDoc>) {
+    fn process_raw_doc(
+        &mut self,
+        raw_doc: Bytes,
+        processed_docs: &mut Vec<ProcessedDoc>,
+    ) -> Result<(), DocProcessorError> {
         let num_bytes = raw_doc.len();
 
         #[cfg(feature = "vrl")]
@@ -488,10 +503,14 @@ impl DocProcessor {
                         source_id = self.counters.source_id,
                         "{error}",
                     );
+                    if self.fail_on_invalid_doc {
+                        return Err(error);
+                    }
                     self.counters.record_error(error, num_bytes as u64);
                 }
             }
         }
+        Ok(())
     }
 
     fn process_json_doc(&self, json_doc: JsonDoc) -> Result<ProcessedDoc, DocProcessorError> {
@@ -587,7 +606,9 @@ impl Handler<RawDocBatch> for DocProcessor {
 
         for raw_doc in raw_doc_batch.docs {
             let _protected_zone_guard = ctx.protect_zone();
-            self.process_raw_doc(raw_doc, &mut processed_docs);
+            if let Err(error) = self.process_raw_doc(raw_doc, &mut processed_docs) {
+                return Err(anyhow::Error::new(error).into());
+            }
             ctx.record_progress();
         }
         let processed_doc_batch = ProcessedDocBatch::new(

@@ -13,8 +13,22 @@
 // limitations under the License.
 
 use quickwit_metastore::SplitMetadata;
+use tantivy::TrackedObject;
+
+use crate::merge_policy::MergeOperation;
 
 #[derive(Clone, Debug)]
 pub struct NewSplits {
     pub new_splits: Vec<SplitMetadata>,
+}
+
+/// Sent by `MergePublisher` back to `MergePlanner` after a merge finishes publishing.
+///
+/// Carrying `completed_merge` keeps `MergePlanner`'s `ongoing_merge_operations_inventory`
+/// non-empty until the planner has recorded `new_splits` and planned any follow-up merges,
+/// avoiding a race where the planner appears idle mid-handoff.
+#[derive(Debug)]
+pub(crate) struct MergeCompleted {
+    pub new_splits: Vec<SplitMetadata>,
+    pub completed_merge: TrackedObject<MergeOperation>,
 }

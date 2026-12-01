@@ -39,7 +39,7 @@ use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, instrument};
 
-use super::merge_planner::RunFinalizeMergePolicyAndQuit;
+use super::merge_planner::{NotifyWhenIdle, RunFinalizeMergePolicyAndQuit};
 use super::{MergeExecutor, MergePlanner, MergeSplitDownloader, Packager};
 use crate::actors::indexing_pipeline::wait_duration_before_retry;
 use crate::actors::publisher::DisconnectMergePlanner;
@@ -69,6 +69,20 @@ static SPAWN_PIPELINE_SEMAPHORE: Semaphore = Semaphore::const_new(10);
 /// instance, if one of the actor is stuck).
 #[derive(Debug, Clone, Copy)]
 pub struct FinishPendingMergesAndShutdownPipeline;
+
+/// Instructs the merge pipeline to wait until all ongoing and cascading merges have settled
+/// (i.e. no merge is in flight and the merge policy produces no further operations), then
+/// disconnect the merge publisher, run the finalizer merge policy, and shut down.
+///
+/// Unlike [`FinishPendingMergesAndShutdownPipeline`], this keeps the feedback loop from
+/// `MergePublisher` to `MergePlanner` connected until all merge rounds finish, which ensures
+/// bulk loads leave no merge-eligible splits behind.
+#[derive(Debug, Clone, Copy)]
+pub struct FinishAllMergesAndShutdownPipeline;
+
+/// Internal message sent by [`MergePlanner`] once all ongoing and cascading merges have settled.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MergePlannerIdle;
 
 pub const SUPERVISE_LOOP_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -114,6 +128,9 @@ pub struct MergePipeline {
     initial_immature_splits_opt: Option<Vec<SplitMetadata>>,
     // After it is set to true, we don't respawn pipeline actors if they fail.
     shutdown_initiated: bool,
+    // When true, any spawn or actor failure terminates the merge pipeline immediately instead of
+    // scheduling a respawn.
+    fail_fast: bool,
 }
 
 #[async_trait]
@@ -160,7 +177,15 @@ impl MergePipeline {
             merge_planner_mailbox,
             initial_immature_splits_opt,
             shutdown_initiated: false,
+            fail_fast: false,
         }
+    }
+
+    /// Configures the pipeline to exit immediately with the failing actor's error instead of
+    /// retrying on failure. Used by one-shot CLI commands such as `local-ingest`.
+    pub fn with_fail_fast(mut self) -> Self {
+        self.fail_fast = true;
+        self
     }
 
     pub fn merge_planner_mailbox(&self) -> &Mailbox<MergePlanner> {
@@ -367,18 +392,64 @@ impl MergePipeline {
         Ok(())
     }
 
-    async fn terminate(&mut self) {
+    async fn terminate(&mut self) -> Option<ActorExitStatus> {
         self.kill_switch.kill();
-        if let Some(handles) = self.handles_opt.take() {
-            tokio::join!(
-                handles.merge_planner.kill(),
-                handles.merge_split_downloader.kill(),
-                handles.merge_executor.kill(),
-                handles.merge_packager.kill(),
-                handles.merge_uploader.kill(),
-                handles.merge_publisher.kill(),
-            );
-        }
+        let handles = self.handles_opt.take()?;
+        let (
+            (planner_status, _),
+            (downloader_status, _),
+            (executor_status, _),
+            (packager_status, _),
+            (uploader_status, _),
+            (publisher_status, _),
+        ) = tokio::join!(
+            handles.merge_planner.kill(),
+            handles.merge_split_downloader.kill(),
+            handles.merge_executor.kill(),
+            handles.merge_packager.kill(),
+            handles.merge_uploader.kill(),
+            handles.merge_publisher.kill(),
+        );
+        [
+            planner_status,
+            downloader_status,
+            executor_status,
+            packager_status,
+            uploader_status,
+            publisher_status,
+        ]
+        .into_iter()
+        .find(|status| {
+            matches!(
+                status,
+                ActorExitStatus::Failure(_) | ActorExitStatus::Panicked
+            )
+        })
+    }
+
+    async fn disconnect_and_finalize(&self) {
+        let Some(handles) = &self.handles_opt else {
+            return;
+        };
+        // This disconnects the merge planner from the merge publisher,
+        // breaking the merge planner pipeline loop.
+        //
+        // As a result, the pipeline will naturally terminate
+        // once all of the pending / ongoing merge operations are completed.
+        let _ = handles
+            .merge_publisher
+            .mailbox()
+            .send_message(DisconnectMergePlanner)
+            .await;
+
+        // We also initiate the merge planner finalization routine.
+        // Depending on the merge policy, it may emit a few more merge
+        // operations.
+        let _ = handles
+            .merge_planner
+            .mailbox()
+            .send_message(RunFinalizeMergePolicyAndQuit)
+            .await;
     }
 
     async fn perform_observe(&mut self) {
@@ -416,7 +487,12 @@ impl MergePipeline {
         match health {
             Health::Healthy => {}
             Health::FailureOrUnhealthy => {
-                self.terminate().await;
+                let failure_opt = self.terminate().await;
+                if self.fail_fast || self.shutdown_initiated {
+                    return Err(failure_opt.unwrap_or_else(|| {
+                        anyhow::anyhow!("merge pipeline became unhealthy").into()
+                    }));
+                }
                 ctx.schedule_self_msg(*quickwit_actors::HEARTBEAT, Spawn { retry_count: 0 });
             }
             Health::Success => {
@@ -487,30 +563,49 @@ impl Handler<FinishPendingMergesAndShutdownPipeline> for MergePipeline {
         info!(index_uid=%self.params.pipeline_id.index_uid, "shutdown merge pipeline initiated");
         // From now on, we will not respawn the pipeline if it fails.
         self.shutdown_initiated = true;
-        if let Some(handles) = &self.handles_opt {
-            // This disconnects the merge planner from the merge publisher,
-            // breaking the merge planner pipeline loop.
-            //
-            // As a result, the pipeline will naturally terminate
-            // once all of the pending / ongoing merge operations are completed.
-            let _ = handles
-                .merge_publisher
-                .mailbox()
-                .send_message(DisconnectMergePlanner)
-                .await;
+        self.disconnect_and_finalize().await;
+        Ok(())
+    }
+}
 
-            // We also initiate the merge planner finalization routine.
-            // Depending on the merge policy, it may emit a few more merge
-            // operations.
-            let _ = handles
-                .merge_planner
-                .mailbox()
-                .send_message(RunFinalizeMergePolicyAndQuit)
-                .await;
-        } else {
-            // we won't respawn the pipeline in the future, so there is nothing
-            // to do here.
-        }
+#[async_trait]
+impl Handler<FinishAllMergesAndShutdownPipeline> for MergePipeline {
+    type Reply = ();
+    async fn handle(
+        &mut self,
+        _: FinishAllMergesAndShutdownPipeline,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        info!(index_uid=%self.params.pipeline_id.index_uid, "draining merge pipeline before shutdown");
+        // From now on, we will not respawn the pipeline if it fails.
+        self.shutdown_initiated = true;
+        let Some(handles) = &self.handles_opt else {
+            return Err(ActorExitStatus::Success);
+        };
+        let _ = ctx
+            .protect_future(
+                handles
+                    .merge_planner
+                    .mailbox()
+                    .send_message(NotifyWhenIdle {
+                        reply_to: ctx.mailbox().clone(),
+                    }),
+            )
+            .await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Handler<MergePlannerIdle> for MergePipeline {
+    type Reply = ();
+    async fn handle(
+        &mut self,
+        _: MergePlannerIdle,
+        _ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        info!(index_uid=%self.params.pipeline_id.index_uid, "merge planner is idle, finalizing merge pipeline");
+        self.disconnect_and_finalize().await;
         Ok(())
     }
 }
@@ -537,6 +632,9 @@ impl Handler<Spawn> for MergePipeline {
             {
                 info!(error = ?spawn_error, "could not spawn pipeline, index might have been deleted");
                 return Err(ActorExitStatus::Success);
+            }
+            if self.fail_fast {
+                return Err(spawn_error.into());
             }
             let retry_delay = wait_duration_before_retry(spawn.retry_count);
             error!(error = ?spawn_error, retry_count = spawn.retry_count, retry_delay = ?retry_delay, "error while spawning indexing pipeline, retrying after some time");

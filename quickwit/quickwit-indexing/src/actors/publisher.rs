@@ -27,7 +27,7 @@ use tracing::{error, info, instrument, warn};
 
 use crate::actors::MergePlanner;
 use crate::metrics::record_published_split;
-use crate::models::{NewSplits, PublishLock, SharedPublishToken, SplitsUpdate};
+use crate::models::{MergeCompleted, NewSplits, PublishLock, SharedPublishToken, SplitsUpdate};
 use crate::source::{SourceActor, SuggestTruncate};
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -240,6 +240,7 @@ impl Handler<SplitsUpdate> for Publisher {
             replaced_split_ids,
             checkpoint_delta_opt,
             publish_lock,
+            merge_task,
             ..
         } = split_update;
 
@@ -299,13 +300,29 @@ impl Handler<SplitsUpdate> for Publisher {
         );
         suggest_truncate(ctx, &self.source_mailbox_opt, checkpoint_delta_opt).await;
 
-        if !new_splits.is_empty() {
-            if let Some(merge_planner_mailbox) = self.merge_planner_mailbox_opt.as_ref() {
+        // Release the merge concurrency permit now that publishing succeeded, while keeping the
+        // tracked `MergeOperation` alive until `MergePlanner` handles `MergeCompleted`.
+        let completed_merge_opt = merge_task.map(|task| task.merge_operation);
+        let has_new_splits = !new_splits.is_empty();
+        if let Some(merge_planner_mailbox) = self.merge_planner_mailbox_opt.as_ref() {
+            if let Some(completed_merge) = completed_merge_opt {
+                let _ = ctx
+                    .send_message(
+                        merge_planner_mailbox,
+                        MergeCompleted {
+                            new_splits,
+                            completed_merge,
+                        },
+                    )
+                    .await;
+            } else if has_new_splits {
                 let _ = ctx
                     .send_message(merge_planner_mailbox, NewSplits { new_splits })
                     .await;
             }
+        }
 
+        if has_new_splits {
             if replaced_split_ids.is_empty() {
                 self.counters.num_published_splits += 1;
             } else {
