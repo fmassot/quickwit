@@ -358,12 +358,12 @@ pub mod shared_state_for_tests {
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
-    use std::time::Instant;
     use std::vec;
 
     use quickwit_common::uri::Uri;
     use quickwit_proto::types::IndexUid;
     use shared_state_for_tests::mock_metastore;
+    use tokio::time::Instant;
 
     use super::*;
     use crate::source::queue_sources::message::{MessageMetadata, PreProcessedPayload};

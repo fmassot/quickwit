@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use quickwit_actors::{
@@ -37,6 +37,7 @@ use quickwit_proto::metastore::{
 };
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tracing::{debug, error, info, instrument};
 
 use super::merge_planner::RunFinalizeMergePolicyAndQuit;

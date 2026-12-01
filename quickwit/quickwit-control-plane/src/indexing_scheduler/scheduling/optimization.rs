@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Instant;
-
 use fnv::FnvHashMap;
+use quickwit_common::rand::RngProvider;
 use quickwit_proto::indexing::IndexingTask;
 use quickwit_proto::ingest::ingester::IngesterStatus;
 use quickwit_proto::types::{AvailabilityZone, NodeId, ShardId, SourceUid};
 use rand::Rng;
 use rand::seq::SliceRandom;
+use tokio::time::Instant;
 
 use super::{
     Eligibility, IndexerInfo, SourceToSchedule, compute_max_num_shards_per_pipeline,
@@ -60,16 +60,14 @@ pub(super) fn try_optimize_plan(
     sources: &[SourceToSchedule],
     shard_locations: &ShardLocations,
     indexer_infos: &FnvHashMap<NodeId, IndexerInfo>,
+    rng: &RngProvider,
 ) {
     if improve_physical_plan_density(physical_plan, sources) {
         return;
     }
-    improve_physical_plan_locality(
-        physical_plan,
-        shard_locations,
-        indexer_infos,
-        &mut rand::rng(),
-    );
+    rng.with_rng(|rng| {
+        improve_physical_plan_locality(physical_plan, shard_locations, indexer_infos, rng);
+    });
 }
 
 /// Stable = the produced plans are the same, and the cluster was also stable in that time - all
@@ -359,7 +357,7 @@ fn apply_locality_improvement(
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use fnv::FnvHashMap;
     use quickwit_proto::indexing::{IndexingTask, mcpu};
@@ -369,6 +367,7 @@ mod tests {
     };
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use tokio::time::Instant;
 
     use super::{
         LocalityImprovementPipeline, arrange_shards_in_home_zones,
