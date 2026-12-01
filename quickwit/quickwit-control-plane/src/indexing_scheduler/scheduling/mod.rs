@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use fnv::{FnvHashMap, FnvHashSet};
+use quickwit_common::rand::RngProvider;
 use quickwit_common::rate_limited_debug;
 use quickwit_proto::indexing::{CpuCapacity, IndexingTask};
 use quickwit_proto::types::{AvailabilityZone, NodeId, PipelineUid, ShardId, SourceUid};
@@ -829,6 +830,7 @@ fn inflate_node_capacities_if_necessary(problem: &mut SchedulingProblem) {
 ///
 /// TODO cut into pipelines.
 /// Panics if any sources has no shards.
+#[cfg(test)]
 pub fn build_physical_indexing_plan(
     sources: &[SourceToSchedule],
     indexer_infos: &FnvHashMap<NodeId, IndexerInfo>,
@@ -836,6 +838,26 @@ pub fn build_physical_indexing_plan(
     previous_plan_opt: Option<&PhysicalIndexingPlan>,
     shard_locations: &ShardLocations,
     can_optimize_plan: bool,
+) -> PhysicalIndexingPlan {
+    build_physical_indexing_plan_with_rng(
+        sources,
+        indexer_infos,
+        locality_aware,
+        previous_plan_opt,
+        shard_locations,
+        can_optimize_plan,
+        &RngProvider::os(),
+    )
+}
+
+pub fn build_physical_indexing_plan_with_rng(
+    sources: &[SourceToSchedule],
+    indexer_infos: &FnvHashMap<NodeId, IndexerInfo>,
+    locality_aware: bool,
+    previous_plan_opt: Option<&PhysicalIndexingPlan>,
+    shard_locations: &ShardLocations,
+    can_optimize_plan: bool,
+    rng: &RngProvider,
 ) -> PhysicalIndexingPlan {
     // Asserts that the source are valid.
     check_sources(sources);
@@ -881,6 +903,7 @@ pub fn build_physical_indexing_plan(
             sources,
             shard_locations,
             indexer_infos,
+            rng,
         );
     }
 

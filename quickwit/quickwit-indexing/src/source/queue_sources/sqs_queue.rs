@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -27,6 +27,7 @@ use quickwit_common::rate_limited_error;
 use quickwit_common::retry::RetryParams;
 use quickwit_storage::OwnedBytes;
 use regex::Regex;
+use tokio::time::Instant;
 
 use super::message::MessageMetadata;
 use super::{Queue, RawMessage};
