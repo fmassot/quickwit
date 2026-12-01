@@ -12,19 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashSet, VecDeque};
-use std::io::{IsTerminal, Stdout, Write, stdout};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use std::{env, fmt, io};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{ArgMatches, Command, arg};
-use colored::{ColoredString, Colorize};
-use humantime::format_duration;
+use colored::Colorize;
 use quickwit_actors::{ActorExitStatus, ActorHandle, Mailbox, Universe};
 use quickwit_cluster::{ChitchatTransport, Cluster, ClusterMember, FailureDetectorConfig};
 use quickwit_common::pubsub::EventBroker;
@@ -32,16 +29,13 @@ use quickwit_common::runtimes::RuntimesConfig;
 use quickwit_common::uri::Uri;
 use quickwit_config::service::QuickwitService;
 use quickwit_config::{
-    CLI_SOURCE_ID, IndexerConfig, NodeConfig, SourceConfig, SourceInputFormat, SourceParams,
-    TransformConfig, VecSourceParams,
+    IndexerConfig, NodeConfig, SourceConfig, SourceInputFormat, SourceParams, VecSourceParams,
 };
-use quickwit_index_management::{IndexService, clear_cache_directory};
+use quickwit_index_management::IndexService;
+use quickwit_indexing::IndexingSplitCache;
 use quickwit_indexing::actors::{IndexingService, MergePipeline, MergeSchedulerService};
 use quickwit_indexing::docs_clustering::Fingerprinter;
-use quickwit_indexing::models::{
-    DetachIndexingPipeline, DetachMergePipeline, IndexingStatistics, SpawnPipeline,
-};
-use quickwit_indexing::{IndexingPipeline, IndexingSplitCache};
+use quickwit_indexing::models::{DetachMergePipeline, SpawnPipeline};
 use quickwit_ingest::IngesterPool;
 use quickwit_metastore::IndexMetadataResponseExt;
 use quickwit_proto::indexing::CpuCapacity;
@@ -55,14 +49,19 @@ use quickwit_serve::{
 };
 use quickwit_storage::{BundleStorage, Storage};
 use quickwit_transport::ChannelFactory;
-use thousands::Separable;
 use tracing::debug;
 
 use crate::checklist::{GREEN_COLOR, RED_COLOR};
 use crate::{
-    THROUGHPUT_WINDOW_SIZE, config_cli_arg, get_resolvers, info, load_node_config,
-    run_index_checklist, start_actor_runtimes,
+    config_cli_arg, get_resolvers, info, load_node_config, run_index_checklist,
+    start_actor_runtimes,
 };
+
+mod ingest_progress;
+mod local_ingest;
+
+use local_ingest::is_parquet_uri;
+pub use local_ingest::local_ingest_docs_cli;
 
 pub fn build_tool_command() -> Command {
     Command::new("tool")
@@ -71,8 +70,8 @@ pub fn build_tool_command() -> Command {
         .subcommand(
             Command::new("local-ingest")
                 .display_order(10)
-                .about("Indexes NDJSON documents locally.")
-                .long_about("Local ingest indexes locally NDJSON documents from a file or from stdin and uploads splits on the configured storage.")
+                .about("Indexes NDJSON or Parquet documents locally.")
+                .long_about("Local ingest indexes locally NDJSON documents from a file or from stdin, or rows of a local `.parquet` file (requires the `parquet` feature), and uploads splits on the configured storage.")
                 .args(&[
                     arg!(--index <INDEX> "ID of the target index")
                         .display_order(1)
@@ -81,6 +80,10 @@ pub fn build_tool_command() -> Command {
                         .required(false),
                     arg!(--"input-format" <INPUT_FORMAT> "Format of the input data.")
                         .default_value("json")
+                        .required(false),
+                    arg!(--"num-pipelines" <NUM_PIPELINES> "Number of indexing pipelines running in parallel. Values greater than 1 require a `.parquet` input file. Defaults to half the number of CPUs for a `.parquet` input file, 1 otherwise.")
+                        .required(false),
+                    arg!(--"exclude-columns" <EXCLUDE_COLUMNS> "Comma-separated top-level columns of a `.parquet` input file that are not read nor indexed.")
                         .required(false),
                     arg!(--overwrite "Overwrites pre-existing index.")
                         .required(false),
@@ -177,6 +180,10 @@ pub struct LocalIngestDocsArgs {
     pub overwrite: bool,
     pub vrl_script: Option<String>,
     pub clear_cache: bool,
+    /// Number of indexing pipelines. Values greater than 1 require a `.parquet` input file.
+    pub num_pipelines: NonZeroUsize,
+    /// Top-level columns of a `.parquet` input file that are not read nor indexed.
+    pub excluded_columns: Vec<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -263,6 +270,43 @@ impl ToolCliCommand {
         let overwrite = matches.get_flag("overwrite");
         let vrl_script = matches.remove_one::<String>("transform-script");
         let clear_cache = !matches.get_flag("keep-cache");
+        let num_pipelines_opt: Option<NonZeroUsize> = matches
+            .remove_one::<String>("num-pipelines")
+            .map(|num_pipelines| num_pipelines.parse())
+            .transpose()
+            .context("`num-pipelines` must be a strictly positive integer")?;
+        let excluded_columns: Vec<String> = matches
+            .remove_one::<String>("exclude-columns")
+            .map(|columns| {
+                columns
+                    .split(',')
+                    .map(|column| column.trim().to_string())
+                    .filter(|column| !column.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let is_parquet = matches!(&input_path_opt, Some(input_path) if is_parquet_uri(input_path));
+        if is_parquet && input_format != SourceInputFormat::Json {
+            bail!("Parquet rows are indexed as `json` documents: remove `--input-format`");
+        }
+        if !is_parquet
+            && let Some(num_pipelines) = num_pipelines_opt
+            && num_pipelines.get() > 1
+        {
+            bail!("`--num-pipelines` greater than 1 requires a `.parquet` input file");
+        }
+        if !is_parquet && !excluded_columns.is_empty() {
+            bail!("`--exclude-columns` requires a `.parquet` input file");
+        }
+        // Measured optimum: 16 pipelines on m8gd.8xlarge (32 vCPUs), with 5M-doc splits.
+        let num_pipelines = num_pipelines_opt.unwrap_or_else(|| {
+            if is_parquet {
+                NonZeroUsize::new(quickwit_common::num_cpus() / 2).unwrap_or(NonZeroUsize::MIN)
+            } else {
+                NonZeroUsize::MIN
+            }
+        });
 
         Ok(Self::LocalIngest(LocalIngestDocsArgs {
             config_uri,
@@ -272,6 +316,8 @@ impl ToolCliCommand {
             overwrite,
             vrl_script,
             clear_cache,
+            num_pipelines,
+            excluded_columns,
         }))
     }
 
@@ -396,146 +442,6 @@ impl ToolCliCommand {
             Self::Merge(args) => merge_cli(args).await,
             Self::ExtractSplit(args) => extract_split_cli(args).await,
         }
-    }
-}
-
-pub async fn local_ingest_docs_cli(args: LocalIngestDocsArgs) -> anyhow::Result<()> {
-    debug!(args=?args, "local-ingest-docs");
-    println!("❯ Ingesting documents locally...");
-
-    let config = load_node_config(&args.config_uri, None).await?;
-    let (storage_resolver, metastore_resolver) =
-        get_resolvers(&config.storage_configs, &config.metastore_configs);
-    let mut metastore = metastore_resolver.resolve(&config.metastore_uri).await?;
-
-    let source_params = if let Some(uri) = args.input_path_opt.as_ref() {
-        SourceParams::file_from_uri(uri.clone())
-    } else {
-        SourceParams::stdin()
-    };
-    let transform_config = args
-        .vrl_script
-        .map(|vrl_script| TransformConfig::new(vrl_script, None));
-    let source_config = SourceConfig {
-        source_id: CLI_SOURCE_ID.to_string(),
-        num_pipelines: NonZeroUsize::MIN,
-        enabled: true,
-        source_params,
-        transform_config,
-        input_format: args.input_format,
-    };
-    run_index_checklist(
-        &mut metastore,
-        &storage_resolver,
-        &args.index_id,
-        Some(&source_config),
-    )
-    .await?;
-
-    if args.overwrite {
-        let mut index_service = IndexService::new(metastore.clone(), storage_resolver.clone());
-        index_service.clear_index(&args.index_id).await?;
-    }
-    // The indexing service needs to update its cluster chitchat state so that the control plane is
-    // aware of the running tasks. We thus create a fake cluster to instantiate the indexing service
-    // and avoid impacting potential control plane running on the cluster.
-    let cluster = create_empty_cluster(&config).await?;
-    let indexer_config = IndexerConfig {
-        ..Default::default()
-    };
-    let runtimes_config = RuntimesConfig::get();
-    start_actor_runtimes(
-        runtimes_config,
-        &HashSet::from_iter([QuickwitService::Indexer]),
-    )?;
-    let universe = Universe::new();
-    let merge_scheduler_service_mailbox = universe.get_or_spawn_one();
-    let split_cache =
-        Arc::new(IndexingSplitCache::from_config(&indexer_config, &config.data_dir_path).await?);
-    let fingerprinter_opt = config
-        .docs_clustering_config
-        .as_ref()
-        .map(Fingerprinter::new);
-    let indexing_server = IndexingService::new(
-        config.node_id.clone(),
-        config.data_dir_path.clone(),
-        indexer_config,
-        runtimes_config.num_threads_blocking,
-        cluster,
-        metastore,
-        None,
-        Some(merge_scheduler_service_mailbox),
-        IngesterPool::default(),
-        storage_resolver,
-        EventBroker::default(),
-        split_cache,
-        fingerprinter_opt,
-    )
-    .await?;
-    let (indexing_server_mailbox, indexing_server_handle) =
-        universe.spawn_builder().spawn(indexing_server);
-    let pipeline_id = indexing_server_mailbox
-        .ask_for_res(SpawnPipeline {
-            index_id: args.index_id.clone(),
-            source_config,
-            pipeline_uid: PipelineUid::random(),
-        })
-        .await?;
-    let merge_pipeline_handle = indexing_server_mailbox
-        .ask_for_res(DetachMergePipeline {
-            pipeline_id: pipeline_id.merge_pipeline_id(),
-        })
-        .await?;
-    let indexing_pipeline_handle = indexing_server_mailbox
-        .ask_for_res(DetachIndexingPipeline { pipeline_id })
-        .await?;
-
-    if args.input_path_opt.is_none() && io::stdin().is_terminal() {
-        let eof_shortcut = match env::consts::OS {
-            "windows" => "CTRL+Z",
-            _ => "CTRL+D",
-        };
-        println!(
-            "Please, enter JSON documents one line at a time.\nEnd your input using \
-             {eof_shortcut}."
-        );
-    }
-    let statistics =
-        start_statistics_reporting_loop(indexing_pipeline_handle, args.input_path_opt.is_none())
-            .await?;
-
-    merge_pipeline_handle
-        .mailbox()
-        .ask(quickwit_indexing::FinishPendingMergesAndShutdownPipeline)
-        .await?;
-    merge_pipeline_handle.join().await;
-
-    // Shutdown the indexing server.
-    universe
-        .send_exit_with_success(&indexing_server_mailbox)
-        .await?;
-    indexing_server_handle.join().await;
-    universe.quit().await;
-    if statistics.num_published_splits > 0 {
-        println!(
-            "Now, you can query the index with the following command:\nquickwit index search \
-             --index {} --config ./config/quickwit.yaml --query \"my query\"",
-            args.index_id
-        );
-    }
-
-    if args.clear_cache {
-        println!("Clearing local cache directory...");
-        clear_cache_directory(&config.data_dir_path).await?;
-        println!("{} Local cache directory cleared.", "✔".color(GREEN_COLOR));
-    }
-
-    match statistics.num_invalid_docs {
-        0 => {
-            println!("{} Documents successfully indexed.", "✔".color(GREEN_COLOR));
-            Ok(())
-        }
-        _ => bail!("failed to ingest all the documents"),
     }
 }
 
@@ -767,187 +673,6 @@ async fn extract_split_cli(args: ExtractSplitArgs) -> anyhow::Result<()> {
 
     println!("{} Split successfully extracted.", "✔".color(GREEN_COLOR));
     Ok(())
-}
-
-/// Starts a tokio task that displays the indexing statistics
-/// every once in awhile.
-pub async fn start_statistics_reporting_loop(
-    pipeline_handle: ActorHandle<IndexingPipeline>,
-    is_stdin: bool,
-) -> anyhow::Result<IndexingStatistics> {
-    let mut stdout_handle = stdout();
-    let start_time = Instant::now();
-    let mut throughput_calculator = ThroughputCalculator::new(start_time);
-    let mut report_interval = tokio::time::interval(Duration::from_secs(1));
-
-    loop {
-        // TODO fixme. The way we wait today is a bit lame: if the indexing pipeline exits, we will
-        // still wait up to an entire heartbeat...  Ideally we should  select between two
-        // futures.
-        report_interval.tick().await;
-        // Try to receive with a timeout of 1 second.
-        // 1 second is also the frequency at which we update statistic in the console
-        pipeline_handle.refresh_observe();
-
-        let observation = pipeline_handle.last_observation();
-
-        // Let's not display live statistics to allow screen to scroll.
-        if observation.num_docs > 0 {
-            display_statistics(&mut stdout_handle, &mut throughput_calculator, &observation)?;
-        }
-
-        if pipeline_handle.state().is_exit() {
-            break;
-        }
-    }
-    let (pipeline_exit_status, pipeline_statistics) = pipeline_handle.join().await;
-    if !pipeline_exit_status.is_success() {
-        bail!(pipeline_exit_status);
-    }
-    // If we have received zero docs at this point,
-    // there is no point in displaying report.
-    if pipeline_statistics.num_docs == 0 {
-        return Ok(pipeline_statistics);
-    }
-
-    if is_stdin {
-        display_statistics(
-            &mut stdout_handle,
-            &mut throughput_calculator,
-            &pipeline_statistics,
-        )?;
-    }
-    // display end of task report
-    println!();
-    let secs = Duration::from_secs(start_time.elapsed().as_secs());
-    if pipeline_statistics.num_invalid_docs == 0 {
-        println!(
-            "Indexed {} documents in {}.",
-            pipeline_statistics.num_docs.separate_with_commas(),
-            format_duration(secs)
-        );
-    } else {
-        let num_indexed_docs = (pipeline_statistics.num_docs
-            - pipeline_statistics.num_invalid_docs)
-            .separate_with_commas();
-
-        let error_rate = (pipeline_statistics.num_invalid_docs as f64
-            / pipeline_statistics.num_docs as f64)
-            * 100.0;
-
-        println!(
-            "Indexed {} out of {} documents in {}. Failed to index {} document(s). {}\n",
-            num_indexed_docs,
-            pipeline_statistics.num_docs.separate_with_commas(),
-            format_duration(secs),
-            pipeline_statistics.num_invalid_docs.separate_with_commas(),
-            colorize_error_rate(error_rate),
-        );
-    }
-
-    Ok(pipeline_statistics)
-}
-
-fn colorize_error_rate(error_rate: f64) -> ColoredString {
-    let error_rate_message = format!("({error_rate:.1}% error rate)");
-    if error_rate < 1.0 {
-        error_rate_message.yellow()
-    } else if error_rate < 5.0 {
-        error_rate_message.truecolor(255, 181, 46) //< Orange
-    } else {
-        error_rate_message.red()
-    }
-}
-
-/// A struct to print data on the standard output.
-struct Printer<'a> {
-    pub stdout: &'a mut Stdout,
-}
-
-impl Printer<'_> {
-    pub fn print_header(&mut self, header: &str) -> io::Result<()> {
-        write!(&mut self.stdout, " {}", header.bright_blue())?;
-        Ok(())
-    }
-
-    pub fn print_value(&mut self, fmt_args: fmt::Arguments) -> io::Result<()> {
-        write!(&mut self.stdout, " {fmt_args}")
-    }
-
-    pub fn flush(&mut self) -> io::Result<()> {
-        self.stdout.flush()
-    }
-}
-
-fn display_statistics(
-    stdout: &mut Stdout,
-    throughput_calculator: &mut ThroughputCalculator,
-    statistics: &IndexingStatistics,
-) -> anyhow::Result<()> {
-    let elapsed_duration = time::Duration::try_from(throughput_calculator.elapsed_time())?;
-    let elapsed_time = format!(
-        "{:02}:{:02}:{:02}",
-        elapsed_duration.whole_hours(),
-        elapsed_duration.whole_minutes() % 60,
-        elapsed_duration.whole_seconds() % 60
-    );
-    let throughput_mb_s = throughput_calculator.calculate(statistics.total_bytes_processed);
-    let mut printer = Printer { stdout };
-    printer.print_header("Num docs")?;
-    printer.print_value(format_args!("{:>7}", statistics.num_docs))?;
-    printer.print_header("Parse errs")?;
-    printer.print_value(format_args!("{:>5}", statistics.num_invalid_docs))?;
-    printer.print_header("PublSplits")?;
-    printer.print_value(format_args!("{:>3}", statistics.num_published_splits))?;
-    printer.print_header("Input size")?;
-    printer.print_value(format_args!(
-        "{:>5}MB",
-        statistics.total_bytes_processed / 1_000_000
-    ))?;
-    printer.print_header("Thrghput")?;
-    printer.print_value(format_args!("{throughput_mb_s:>5.2}MB/s"))?;
-    printer.print_header("Time")?;
-    printer.print_value(format_args!("{elapsed_time}\n"))?;
-    printer.flush()?;
-    Ok(())
-}
-
-/// ThroughputCalculator is used to calculate throughput.
-struct ThroughputCalculator {
-    /// Stores the time series of processed bytes value.
-    processed_bytes_values: VecDeque<(Instant, u64)>,
-    /// Store the time this calculator started
-    start_time: Instant,
-}
-
-impl ThroughputCalculator {
-    /// Creates new instance.
-    pub fn new(start_time: Instant) -> Self {
-        let processed_bytes_values: VecDeque<(Instant, u64)> = (0..THROUGHPUT_WINDOW_SIZE)
-            .map(|_| (start_time, 0u64))
-            .collect();
-        Self {
-            processed_bytes_values,
-            start_time,
-        }
-    }
-
-    /// Calculates the throughput.
-    pub fn calculate(&mut self, current_processed_bytes: u64) -> f64 {
-        self.processed_bytes_values.pop_front();
-        let current_instant = Instant::now();
-        let (first_instant, first_processed_bytes) = *self.processed_bytes_values.front().unwrap();
-        let elapsed_time = (current_instant - first_instant).as_millis() as f64 / 1_000f64;
-        self.processed_bytes_values
-            .push_back((current_instant, current_processed_bytes));
-        (current_processed_bytes - first_processed_bytes) as f64
-            / 1_000_000f64
-            / elapsed_time.max(1f64)
-    }
-
-    pub fn elapsed_time(&self) -> Duration {
-        self.start_time.elapsed()
-    }
 }
 
 async fn create_empty_cluster(config: &NodeConfig) -> anyhow::Result<Cluster> {
