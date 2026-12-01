@@ -406,6 +406,7 @@ async fn start_ingest_client_if_needed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_control_plane_if_needed(
     node_config: &NodeConfig,
     cluster: &Cluster,
@@ -414,6 +415,7 @@ async fn start_control_plane_if_needed(
     universe: &Universe,
     indexer_pool: &IndexerPool,
     ingester_pool: &IngesterPool,
+    rng: RngProvider,
 ) -> anyhow::Result<(Option<Mailbox<ControlPlane>>, ControlPlaneServiceClient)> {
     if node_config.is_service_enabled(QuickwitService::ControlPlane) {
         check_cluster_configuration(
@@ -435,6 +437,7 @@ async fn start_control_plane_if_needed(
             primary_metastore_client.clone(),
             node_config.default_index_root_uri.clone(),
             &node_config.ingest_api_config,
+            rng,
         )
         .await?;
 
@@ -646,7 +649,7 @@ pub async fn serve_quickwit_with_env(
         serve_env.transport.channel_factory,
         ClusterRuntimeOptions {
             clock: serve_env.clock,
-            rng: serve_env.rng,
+            rng: serve_env.rng.clone(),
         },
     )
     .await
@@ -683,6 +686,7 @@ pub async fn serve_quickwit_with_env(
         &universe,
         &indexer_pool,
         &ingester_pool,
+        serve_env.rng.clone(),
     )
     .await
     .context("failed to start control plane service")?;
@@ -755,6 +759,7 @@ pub async fn serve_quickwit_with_env(
         &event_broker,
         control_plane_client.clone(),
         ingester_pool,
+        serve_env.rng,
     )
     .await
     .context("failed to start ingest v2 service")?;
@@ -1210,6 +1215,7 @@ async fn setup_ingest_v2(
     event_broker: &EventBroker,
     control_plane: ControlPlaneServiceClient,
     ingester_pool: IngesterPool,
+    rng: RngProvider,
 ) -> anyhow::Result<(IngestRouter, IngestRouterServiceClient, Option<Ingester>)> {
     // Instantiate ingest router.
     let self_node_id: NodeId = cluster.self_node_id().to_owned();
@@ -1217,12 +1223,13 @@ async fn setup_ingest_v2(
 
     // Any node can serve ingest requests, so we always instantiate an ingest router.
     // TODO: I'm not sure that's such a good idea.
-    let ingest_router = IngestRouter::new(
+    let ingest_router = IngestRouter::new_with_rng(
         self_node_id.clone(),
         control_plane.clone(),
         ingester_pool.clone(),
         event_broker.clone(),
         node_config.availability_zone.clone(),
+        rng.clone(),
     );
     ingest_router.subscribe();
     setup_ingester_capacity_update_listener(cluster.clone(), event_broker.clone())
@@ -1249,7 +1256,7 @@ async fn setup_ingest_v2(
         fs::create_dir_all(&wal_dir_path)?;
 
         let idle_shard_timeout = get_idle_shard_timeout();
-        let ingester = Ingester::try_new(
+        let ingester = Ingester::try_new_with_rng(
             cluster.clone(),
             control_plane,
             &wal_dir_path,
@@ -1257,6 +1264,7 @@ async fn setup_ingest_v2(
             node_config.ingest_api_config.max_queue_memory_usage,
             rate_limiter_settings,
             idle_shard_timeout,
+            rng,
         )
         .await?;
         ingester.subscribe(event_broker);
@@ -1473,6 +1481,7 @@ async fn setup_control_plane(
     metastore: MetastoreServiceClient,
     default_index_root_uri: Uri,
     ingest_api_config: &IngestApiConfig,
+    rng: RngProvider,
 ) -> anyhow::Result<Mailbox<ControlPlane>> {
     let cluster_id = cluster.cluster_id().to_string();
     let cluster_config = ClusterConfig {
@@ -1482,14 +1491,16 @@ async fn setup_control_plane(
         shard_throughput_limit: ingest_api_config.shard_throughput_limit,
         shard_scale_up_factor: ingest_api_config.shard_scale_up_factor,
     };
-    let (control_plane_mailbox, _control_plane_handle, mut readiness_rx) = ControlPlane::spawn(
-        universe,
-        cluster_config,
-        self_node_id,
-        indexer_pool,
-        ingester_pool,
-        metastore,
-    );
+    let (control_plane_mailbox, _control_plane_handle, mut readiness_rx) =
+        ControlPlane::spawn_with_rng(
+            universe,
+            cluster_config,
+            self_node_id,
+            indexer_pool,
+            ingester_pool,
+            metastore,
+            rng,
+        );
     let subscriber = ControlPlaneEventSubscriber::new(control_plane_mailbox.downgrade());
     event_broker
         .subscribe_without_timeout::<LocalShardsUpdate>(subscriber.clone())

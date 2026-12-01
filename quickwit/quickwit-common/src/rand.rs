@@ -13,14 +13,15 @@
 // limitations under the License.
 
 use std::collections::hash_map::DefaultHasher;
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rand::distr::Alphanumeric;
-use rand::rngs::StdRng;
+use rand::rngs::{StdRng, ThreadRng};
 use rand::seq::IteratorRandom;
-use rand::{RngExt, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng, TryRng};
 
 /// Injectable source of randomness allowing production code to use OS entropy with zero
 /// synchronization overhead while Deterministic Simulation Testing (DST) injects a seeded
@@ -43,6 +44,40 @@ impl fmt::Debug for RngProvider {
     }
 }
 
+/// Borrowed RNG handle passed to [`RngProvider::with_rng`] closures.
+pub enum ProviderRng<'a> {
+    /// Production OS-backed thread-local RNG.
+    Os(ThreadRng),
+    /// Deterministic seeded RNG guarded by a mutex.
+    Seeded(MutexGuard<'a, StdRng>),
+}
+
+impl TryRng for ProviderRng<'_> {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(match self {
+            Self::Os(rng) => rng.next_u32(),
+            Self::Seeded(rng) => rng.next_u32(),
+        })
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(match self {
+            Self::Os(rng) => rng.next_u64(),
+            Self::Seeded(rng) => rng.next_u64(),
+        })
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        match self {
+            Self::Os(rng) => rng.fill_bytes(dest),
+            Self::Seeded(rng) => rng.fill_bytes(dest),
+        }
+        Ok(())
+    }
+}
+
 impl RngProvider {
     /// Returns the production OS-backed RNG provider.
     pub fn os() -> Self {
@@ -62,16 +97,25 @@ impl RngProvider {
         hasher.finish()
     }
 
+    /// Runs `callback` with mutable access to the underlying RNG.
+    pub fn with_rng<T>(&self, callback: impl FnOnce(&mut ProviderRng<'_>) -> T) -> T {
+        match self {
+            Self::Os => {
+                let mut rng = ProviderRng::Os(rand::rng());
+                callback(&mut rng)
+            }
+            Self::Seeded(rng_mutex) => {
+                let guard = rng_mutex.lock().expect("seeded RNG mutex poisoned");
+                let mut rng = ProviderRng::Seeded(guard);
+                callback(&mut rng)
+            }
+        }
+    }
+
     /// Samples up to `amount` elements uniformly at random from `iter`.
     pub fn sample_iter<I, T>(&self, iter: I, amount: usize) -> Vec<T>
     where I: IntoIterator<Item = T> {
-        match self {
-            Self::Os => iter.into_iter().sample(&mut rand::rng(), amount),
-            Self::Seeded(rng_mutex) => {
-                let mut guard = rng_mutex.lock().expect("seeded RNG mutex poisoned");
-                iter.into_iter().sample(&mut *guard, amount)
-            }
-        }
+        self.with_rng(|rng| iter.into_iter().sample(rng, amount))
     }
 }
 

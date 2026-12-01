@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
@@ -26,6 +26,7 @@ use quickwit_cluster::Cluster;
 use quickwit_common::metrics::IN_FLIGHT_INGESTER_PERSIST;
 use quickwit_common::pretty::PrettyDisplay;
 use quickwit_common::pubsub::{EventBroker, EventSubscriber};
+use quickwit_common::rand::RngProvider;
 use quickwit_common::rate_limiter::{RateLimiter, RateLimiterSettings};
 use quickwit_common::{ServiceStream, rate_limited_error, rate_limited_warn};
 use quickwit_metrics::{GaugeGuard, counter, label_values};
@@ -40,7 +41,7 @@ use quickwit_proto::types::{
 };
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::Notify;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::{Span, debug, error, info, instrument, warn};
 
 use super::broadcast::{BroadcastIngesterCapacityScoreTask, BroadcastLocalShardsTask};
@@ -159,6 +160,30 @@ impl Ingester {
         rate_limiter_settings: RateLimiterSettings,
         idle_shard_timeout: Duration,
     ) -> IngestV2Result<Self> {
+        Self::try_new_with_rng(
+            cluster,
+            control_plane,
+            wal_dir_path,
+            disk_capacity,
+            memory_capacity,
+            rate_limiter_settings,
+            idle_shard_timeout,
+            RngProvider::os(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_new_with_rng(
+        cluster: Cluster,
+        control_plane: ControlPlaneServiceClient,
+        wal_dir_path: &Path,
+        disk_capacity: ByteSize,
+        memory_capacity: ByteSize,
+        rate_limiter_settings: RateLimiterSettings,
+        idle_shard_timeout: Duration,
+        rng: RngProvider,
+    ) -> IngestV2Result<Self> {
         let self_node_id: NodeId = cluster.self_node_id();
         let state = IngesterState::load(
             cluster.clone(),
@@ -180,6 +205,7 @@ impl Ingester {
             control_plane,
             weak_state,
             reconcile_shards_notify.clone(),
+            rng,
         );
         report_wal_limits(disk_capacity, memory_capacity);
 

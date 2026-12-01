@@ -23,6 +23,7 @@ use futures::{Future, StreamExt};
 use quickwit_cluster::GenerationId;
 use quickwit_common::metrics::IN_FLIGHT_INGEST_ROUTER;
 use quickwit_common::pubsub::{EventBroker, EventSubscriber};
+use quickwit_common::rand::RngProvider;
 use quickwit_common::{rate_limited_error, rate_limited_warn};
 use quickwit_metrics::{GaugeGuard, counter};
 use quickwit_proto::control_plane::{
@@ -128,9 +129,27 @@ impl IngestRouter {
         event_broker: EventBroker,
         self_availability_zone: Option<AvailabilityZone>,
     ) -> Self {
+        Self::new_with_rng(
+            self_node_id,
+            control_plane,
+            ingester_pool,
+            event_broker,
+            self_availability_zone,
+            RngProvider::os(),
+        )
+    }
+
+    pub fn new_with_rng(
+        self_node_id: NodeId,
+        control_plane: ControlPlaneServiceClient,
+        ingester_pool: IngesterPool,
+        event_broker: EventBroker,
+        self_availability_zone: Option<AvailabilityZone>,
+        rng: RngProvider,
+    ) -> Self {
         let state = Arc::new(Mutex::new(RouterState {
             debouncer: GetOrCreateOpenShardsRequestDebouncer::default(),
-            routing_table: RoutingTable::new(self_availability_zone),
+            routing_table: RoutingTable::with_rng(self_availability_zone, rng),
         }));
         let ingest_semaphore_permits = get_ingest_router_buffer_size().as_u64() as usize;
         let ingest_semaphore = Arc::new(Semaphore::new(ingest_semaphore_permits));

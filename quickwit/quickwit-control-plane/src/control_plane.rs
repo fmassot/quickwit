@@ -30,6 +30,7 @@ use quickwit_actors::{
 };
 use quickwit_common::pretty::PrettyDisplay;
 use quickwit_common::pubsub::EventSubscriber;
+use quickwit_common::rand::RngProvider;
 use quickwit_common::uri::Uri;
 use quickwit_common::{Progress, shared_consts};
 use quickwit_config::{ClusterConfig, IndexConfig, IndexTemplate, SourceConfig};
@@ -123,6 +124,30 @@ impl ControlPlane {
         ActorHandle<Supervisor<Self>>,
         watch::Receiver<bool>,
     ) {
+        Self::spawn_with_rng(
+            universe,
+            cluster_config,
+            self_node_id,
+            indexer_pool,
+            ingester_pool,
+            metastore,
+            RngProvider::os(),
+        )
+    }
+
+    pub fn spawn_with_rng(
+        universe: &Universe,
+        cluster_config: ClusterConfig,
+        self_node_id: NodeId,
+        indexer_pool: IndexerPool,
+        ingester_pool: IngesterPool,
+        metastore: MetastoreServiceClient,
+        rng: RngProvider,
+    ) -> (
+        Mailbox<Self>,
+        ActorHandle<Supervisor<Self>>,
+        watch::Receiver<bool>,
+    ) {
         info!("starting control plane");
         let (readiness_tx, readiness_rx) = watch::channel(false);
         let (control_plane_mailbox, control_plane_handle) =
@@ -131,13 +156,18 @@ impl ControlPlane {
                 let shard_throughput_limit_mib: f32 = cluster_config.shard_throughput_limit.as_u64()
                     as f32
                     / shared_consts::MIB as f32;
-                let indexing_scheduler =
-                    IndexingScheduler::new(cluster_id, self_node_id.clone(), indexer_pool.clone());
-                let ingest_controller = IngestController::new(
+                let indexing_scheduler = IndexingScheduler::new_with_rng(
+                    cluster_id,
+                    self_node_id.clone(),
+                    indexer_pool.clone(),
+                    rng.clone(),
+                );
+                let ingest_controller = IngestController::new_with_rng(
                     metastore.clone(),
                     ingester_pool.clone(),
                     shard_throughput_limit_mib,
                     cluster_config.shard_scale_up_factor,
+                    rng.clone(),
                 );
 
                 let readiness_tx = readiness_tx.clone();
