@@ -17,9 +17,8 @@
 //! Hidden contract:
 //! - [`TurmoilTcpConnector`], [`TurmoilListenerResolver`], and [`TurmoilChitchatTransport`] must
 //!   only be awaited from tasks running inside a `turmoil` host or client runtime.
-//! - Pass `actor_runtime_handle_opt: Some(tokio::runtime::Handle::current())` inside
-//!   `ServeTransport` when booting Quickwit nodes in `turmoil` so all actors stay inside their
-//!   host's Tokio runtime.
+//! - Pass `actor_runtime_handle_opt: Some(tokio::runtime::Handle::current())` inside `ServeEnv`
+//!   when booting Quickwit nodes in `turmoil` so all actors stay inside their host's Tokio runtime.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -37,7 +36,9 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::cluster::{HostId, LinkConfig};
-use crate::env::{ClientFuture, HostAddrs, HostFactory, SimNetwork, SimSeed};
+use crate::env::{
+    ChitchatTransportFactory, ClientFuture, HostAddrs, HostFactory, SimNetwork, SimSeed,
+};
 
 const SIM_REST_PORT: u16 = 7280;
 const SIM_GRPC_PORT: u16 = 7281;
@@ -286,8 +287,8 @@ impl SimNetwork for TurmoilNetwork {
         Arc::new(TurmoilListenerResolver)
     }
 
-    fn chitchat_transport_for_host(&self, _host_id: &HostId) -> Box<dyn Transport> {
-        Box::new(TurmoilChitchatTransport)
+    fn chitchat_transport_factory_for_host(&self, _host_id: &HostId) -> ChitchatTransportFactory {
+        Arc::new(|| Box::new(TurmoilChitchatTransport))
     }
 
     fn partition(&mut self, host_a: &HostId, host_b: &HostId) {

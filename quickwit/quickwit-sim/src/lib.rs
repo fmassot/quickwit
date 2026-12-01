@@ -43,8 +43,8 @@ pub use driver::{
     SimConfig, SimReport, SimRunner, TrackedDoc, Workload, WorkloadEvent,
 };
 pub use env::{
-    ClientFuture, HostAddrs, HostFactory, HostFuture, NodeEnvironment, SimClock, SimEnv,
-    SimNetwork, SimRng, SimSeed, TokioSimClock,
+    ChitchatTransportFactory, ClientFuture, HostAddrs, HostFactory, HostFuture, NodeEnvironment,
+    RngProvider, SimClock, SimEnv, SimNetwork, SimRng, SimSeed, SystemClock, VirtualClock,
 };
 pub use faults::{
     FaultController, FaultDecision, FaultProfile, FaultyStorage, FaultyStorageFactory,

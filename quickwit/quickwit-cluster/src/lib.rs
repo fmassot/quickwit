@@ -23,6 +23,7 @@ mod metrics;
 mod node;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +34,8 @@ pub use chitchat::transport::{
 use chitchat::transport::{RecvOutcome, SendOutcome, Socket, Transport, UdpSocket};
 pub use chitchat::{FailureDetectorConfig, KeyChangeEvent, ListenerHandle};
 pub use grpc_service::cluster_grpc_server;
+use quickwit_common::clock::{Clock, SystemClock};
+use quickwit_common::rand::RngProvider;
 use quickwit_config::NodeConfig;
 use quickwit_config::service::QuickwitService;
 use quickwit_proto::indexing::CpuCapacity;
@@ -66,6 +69,29 @@ impl GenerationId {
 
     pub fn now() -> Self {
         Self(OffsetDateTime::now_utc().unix_timestamp_nanos() as u64)
+    }
+
+    /// Generates a [`GenerationId`] from an injected [`Clock`] (deterministic under DST).
+    pub fn from_clock(clock: &dyn Clock) -> Self {
+        Self(clock.now_unix_nanos())
+    }
+}
+
+/// Injectable clock and RNG options for [`start_cluster_service_with_transport`].
+#[derive(Clone, Debug)]
+pub struct ClusterRuntimeOptions {
+    /// Clock used for `GenerationId` and time-dependent cluster logic.
+    pub clock: Arc<dyn Clock>,
+    /// RNG provider used for gRPC catch-up peer selection.
+    pub rng: RngProvider,
+}
+
+impl Default for ClusterRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(SystemClock),
+            rng: RngProvider::os(),
+        }
     }
 }
 
@@ -121,15 +147,22 @@ pub fn default_gossip_transport() -> Box<dyn GossipTransport> {
 
 pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<Cluster> {
     let channel_factory = ChannelFactory::for_grpc(&node_config.grpc_config)?;
-    start_cluster_service_with_transport(node_config, &CountingUdpTransport, channel_factory).await
+    start_cluster_service_with_transport(
+        node_config,
+        &CountingUdpTransport,
+        channel_factory,
+        ClusterRuntimeOptions::default(),
+    )
+    .await
 }
 
-/// Starts the cluster gossip service with an injected Chitchat [`Transport`] and gRPC
-/// [`ChannelFactory`] (used by Deterministic Simulation Testing).
+/// Starts the cluster gossip service with an injected Chitchat [`Transport`], gRPC
+/// [`ChannelFactory`], and [`ClusterRuntimeOptions`] (used by Deterministic Simulation Testing).
 pub async fn start_cluster_service_with_transport(
     node_config: &NodeConfig,
     transport: &dyn Transport,
     channel_factory: ChannelFactory,
+    runtime_options: ClusterRuntimeOptions,
 ) -> anyhow::Result<Cluster> {
     let cluster_id = node_config.cluster_id.clone();
     let gossip_listen_addr = node_config.gossip_listen_addr;
@@ -137,7 +170,7 @@ pub async fn start_cluster_service_with_transport(
     let indexing_tasks = Vec::new();
 
     let node_id = node_config.node_id.clone();
-    let generation_id = GenerationId::now();
+    let generation_id = GenerationId::from_clock(runtime_options.clock.as_ref());
     let is_ready = false;
     let indexing_cpu_capacity = if node_config.is_service_enabled(QuickwitService::Indexer) {
         node_config.indexer_config.cpu_capacity
@@ -161,7 +194,7 @@ pub async fn start_cluster_service_with_transport(
         dead_node_grace_period: Duration::from_mins(15),
         ..Default::default()
     };
-    let cluster = Cluster::join(
+    let cluster = Cluster::join_with_rng(
         cluster_id,
         node_config.extra_cluster_ids.iter().cloned().collect(),
         self_node,
@@ -172,6 +205,7 @@ pub async fn start_cluster_service_with_transport(
         failure_detector_config,
         transport,
         channel_factory,
+        runtime_options.rng,
     )
     .await?;
     if node_config

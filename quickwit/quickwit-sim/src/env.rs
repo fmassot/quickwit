@@ -21,17 +21,15 @@
 //! - Production crates depend only on `quickwit-transport` traits ([`TcpConnector`],
 //!   [`NetListenerResolver`]) and `chitchat::transport::Transport`, never on `turmoil` directly.
 
-use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::future::Future;
-use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
 
-use async_trait::async_trait;
 use chitchat::transport::Transport as ChitchatTransport;
+pub use quickwit_common::clock::{Clock as SimClock, SystemClock, VirtualClock};
+pub use quickwit_common::rand::RngProvider;
 use quickwit_common::runtimes::RuntimesConfig;
 use quickwit_config::MetastoreConfig;
 use quickwit_metastore::MetastoreResolver;
@@ -68,10 +66,7 @@ impl SimSeed {
 
     /// Deterministically derives an independent seed for a named subsystem or host.
     pub fn derive_sub_seed(self, label: &str) -> Self {
-        let mut hasher = DefaultHasher::new();
-        self.0.hash(&mut hasher);
-        label.hash(&mut hasher);
-        Self(hasher.finish())
+        Self(RngProvider::derive_sub_seed(self.0, label))
     }
 
     /// Constructs a seeded `StdRng` from this seed.
@@ -86,7 +81,7 @@ impl fmt::Display for SimSeed {
     }
 }
 
-/// Thread-safe handle to a deterministic RNG scoped to a node or fault injector.
+/// Thread-safe handle to a deterministic RNG used by [`FaultController`].
 #[derive(Clone, Debug)]
 pub struct SimRng {
     inner: Arc<Mutex<StdRng>>,
@@ -107,39 +102,6 @@ impl SimRng {
     }
 }
 
-/// Abstract monotonic and wall clock injected into Quickwit actors and services.
-#[async_trait]
-pub trait SimClock: fmt::Debug + Send + Sync + 'static {
-    /// Monotonic instant for measuring durations and scheduling timeouts.
-    fn now_instant(&self) -> Instant;
-
-    /// Wall-clock timestamp (for example `GenerationId`, split timestamps, lease expiry).
-    fn now_system(&self) -> SystemTime;
-
-    /// Suspends the current task until `duration` has elapsed on this clock.
-    async fn sleep(&self, duration: Duration);
-}
-
-/// Default Phase 1 [`SimClock`] backed by Tokio timers (which advance on `turmoil`'s
-/// paused virtual clock when called from inside a `turmoil` host).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TokioSimClock;
-
-#[async_trait]
-impl SimClock for TokioSimClock {
-    fn now_instant(&self) -> Instant {
-        tokio::time::Instant::now().into_std()
-    }
-
-    fn now_system(&self) -> SystemTime {
-        SystemTime::now()
-    }
-
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-}
-
 /// Boxed future executed inside a simulated Quickwit host (`turmoil::Sim::host`).
 pub type HostFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'static>>;
 
@@ -148,6 +110,9 @@ pub type HostFactory = Box<dyn Fn() -> HostFuture + 'static>;
 
 /// Boxed future executed inside a simulated client (`turmoil::Sim::client`).
 pub type ClientFuture = Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'static>>;
+
+/// Factory producing a fresh Chitchat [`ChitchatTransport`] on each simulated host boot/bounce.
+pub type ChitchatTransportFactory = Arc<dyn Fn() -> Box<dyn ChitchatTransport> + Send + Sync>;
 
 /// Backend-agnostic network simulator contract (implemented by [`crate::TurmoilNetwork`]).
 ///
@@ -175,8 +140,8 @@ pub trait SimNetwork: fmt::Debug + 'static {
     /// Returns a [`NetListenerResolver`] bound to `host_id`'s simulated network namespace.
     fn listener_resolver_for_host(&self, host_id: &HostId) -> Arc<dyn NetListenerResolver>;
 
-    /// Returns a Chitchat [`ChitchatTransport`] bound to `host_id`'s simulated UDP layer.
-    fn chitchat_transport_for_host(&self, host_id: &HostId) -> Box<dyn ChitchatTransport>;
+    /// Returns a factory building a Chitchat [`ChitchatTransport`] for `host_id`.
+    fn chitchat_transport_factory_for_host(&self, host_id: &HostId) -> ChitchatTransportFactory;
 
     /// Prevents packets from flowing between `host_a` and `host_b`.
     fn partition(&mut self, host_a: &HostId, host_b: &HostId);
@@ -216,10 +181,10 @@ pub struct NodeEnvironment {
     pub tcp_connector: Arc<dyn TcpConnector>,
     /// Chitchat gossip transport injected into `start_cluster_service_with_transport`.
     pub chitchat_transport: Box<dyn ChitchatTransport>,
-    /// Virtual clock shared across the node's actors and services.
+    /// Deterministic wall clock scoped to this node boot.
     pub clock: Arc<dyn SimClock>,
-    /// Deterministic RNG scoped to this node.
-    pub rng: SimRng,
+    /// Injectable [`RngProvider`] passed into Quickwit cluster/control-plane services.
+    pub rng: RngProvider,
 }
 
 impl fmt::Debug for NodeEnvironment {
@@ -242,8 +207,6 @@ impl fmt::Debug for NodeEnvironment {
 pub struct SimEnv {
     /// Root seed for this run.
     pub seed: SimSeed,
-    /// Shared virtual clock.
-    pub clock: Arc<dyn SimClock>,
     /// Simulated network backend (for example [`crate::TurmoilNetwork`]).
     pub network: Box<dyn SimNetwork>,
     /// Dynamic controller for object-storage fault injection and I/O counters.
@@ -261,7 +224,7 @@ pub struct SimEnv {
 impl SimEnv {
     /// Constructs a [`SimEnv`] with isolated in-memory storage, file-backed metastore,
     /// and derived sub-seeds for fault injection.
-    pub fn new(seed: SimSeed, clock: Arc<dyn SimClock>, network: Box<dyn SimNetwork>) -> Self {
+    pub fn new(seed: SimSeed, network: Box<dyn SimNetwork>) -> Self {
         let storage_faults = FaultController::new(seed.derive_sub_seed("storage-faults"));
         let metastore_faults = FaultController::new(seed.derive_sub_seed("metastore-faults"));
         let raw_storage = Arc::new(RamStorage::default());
@@ -274,7 +237,6 @@ impl SimEnv {
         let faulty_storage_factory = FaultyStorageFactory::new(
             Box::new(RamStorageFactory::from_storage(Arc::clone(&raw_storage))),
             storage_faults.clone(),
-            Arc::clone(&clock),
         );
         let storage_resolver = StorageResolver::builder()
             .register(faulty_storage_factory)
@@ -284,11 +246,8 @@ impl SimEnv {
         // The file-backed metastore uses `raw_storage_resolver` underneath so metastore
         // faults are controlled independently by `metastore_faults` without double-faulting.
         let file_metastore_factory = FileBackedMetastoreFactory::new(raw_storage_resolver);
-        let faulty_metastore_factory = FaultyMetastoreFactory::new(
-            Box::new(file_metastore_factory),
-            metastore_faults.clone(),
-            Arc::clone(&clock),
-        );
+        let faulty_metastore_factory =
+            FaultyMetastoreFactory::new(Box::new(file_metastore_factory), metastore_faults.clone());
         let metastore_resolver = MetastoreResolver::builder()
             .register(
                 faulty_metastore_factory,
@@ -299,7 +258,6 @@ impl SimEnv {
 
         Self {
             seed,
-            clock,
             network,
             storage_faults,
             metastore_faults,
@@ -322,23 +280,5 @@ impl SimEnv {
     /// Returns the shared fault-injecting [`MetastoreResolver`].
     pub fn metastore_resolver(&self) -> MetastoreResolver {
         self.metastore_resolver.clone()
-    }
-
-    /// Builds a fresh [`NodeEnvironment`] for `host_id` on each boot or restart.
-    pub fn build_node_environment(&self, host_id: &HostId) -> NodeEnvironment {
-        let node_rng = SimRng::from_seed(self.seed.derive_sub_seed(host_id.as_str()));
-        NodeEnvironment {
-            runtimes_config: RuntimesConfig {
-                num_threads_non_blocking: 1,
-                num_threads_blocking: 1,
-            },
-            storage_resolver: self.storage_resolver.clone(),
-            metastore_resolver: self.metastore_resolver.clone(),
-            listener_resolver: self.network.listener_resolver_for_host(host_id),
-            tcp_connector: self.network.connector_for_host(host_id),
-            chitchat_transport: self.network.chitchat_transport_for_host(host_id),
-            clock: Arc::clone(&self.clock),
-            rng: node_rng,
-        }
     }
 }

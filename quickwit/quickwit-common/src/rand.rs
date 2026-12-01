@@ -12,8 +12,68 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use rand::RngExt;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+
 use rand::distr::Alphanumeric;
+use rand::rngs::StdRng;
+use rand::seq::IteratorRandom;
+use rand::{RngExt, SeedableRng};
+
+/// Injectable source of randomness allowing production code to use OS entropy with zero
+/// synchronization overhead while Deterministic Simulation Testing (DST) injects a seeded
+/// [`StdRng`].
+#[derive(Clone, Default)]
+pub enum RngProvider {
+    /// Production default backed by `rand::rng()`.
+    #[default]
+    Os,
+    /// Deterministic PRNG backed by a shared seeded [`StdRng`].
+    Seeded(Arc<Mutex<StdRng>>),
+}
+
+impl fmt::Debug for RngProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Os => formatter.write_str("RngProvider::Os"),
+            Self::Seeded(_) => formatter.write_str("RngProvider::Seeded(..)"),
+        }
+    }
+}
+
+impl RngProvider {
+    /// Returns the production OS-backed RNG provider.
+    pub fn os() -> Self {
+        Self::Os
+    }
+
+    /// Returns a deterministic RNG provider seeded with `seed`.
+    pub fn seeded(seed: u64) -> Self {
+        Self::Seeded(Arc::new(Mutex::new(StdRng::seed_from_u64(seed))))
+    }
+
+    /// Deterministically derives an independent sub-seed from `root_seed` and `label`.
+    pub fn derive_sub_seed(root_seed: u64, label: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        root_seed.hash(&mut hasher);
+        label.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Samples up to `amount` elements uniformly at random from `iter`.
+    pub fn sample_iter<I, T>(&self, iter: I, amount: usize) -> Vec<T>
+    where I: IntoIterator<Item = T> {
+        match self {
+            Self::Os => iter.into_iter().sample(&mut rand::rng(), amount),
+            Self::Seeded(rng_mutex) => {
+                let mut guard = rng_mutex.lock().expect("seeded RNG mutex poisoned");
+                iter.into_iter().sample(&mut *guard, amount)
+            }
+        }
+    }
+}
 
 /// Appends a random suffix composed of a hyphen and five random alphanumeric characters.
 pub fn append_random_suffix(string: &str) -> String {
@@ -30,7 +90,7 @@ pub fn append_random_suffix(string: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::append_random_suffix;
+    use super::{RngProvider, append_random_suffix};
 
     #[test]
     fn test_append_random_suffix() -> anyhow::Result<()> {
@@ -40,5 +100,14 @@ mod tests {
         assert_eq!(chars.clone().count(), 5);
         assert!(chars.all(|ch| ch.is_ascii_alphanumeric()));
         Ok(())
+    }
+
+    #[test]
+    fn test_seeded_rng_provider_is_deterministic() {
+        let rng_a = RngProvider::seeded(99);
+        let rng_b = RngProvider::seeded(99);
+        let sample_a = rng_a.sample_iter(0..100, 10);
+        let sample_b = rng_b.sample_iter(0..100, 10);
+        assert_eq!(sample_a, sample_b);
     }
 }

@@ -14,8 +14,6 @@
 
 //! Fault-injecting decorator around [`MetastoreService`] and [`MetastoreFactory`].
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use quickwit_common::uri::Uri;
 use quickwit_config::{MetastoreBackend, MetastoreConfig};
@@ -39,7 +37,6 @@ use quickwit_proto::metastore::{
     UpdateSourceRequest, UpdateSplitsDeleteOpstampRequest, UpdateSplitsDeleteOpstampResponse,
 };
 
-use crate::env::SimClock;
 use crate::faults::{FaultController, FaultDecision};
 
 /// Fault-injecting decorator around a [`MetastoreServiceClient`].
@@ -47,21 +44,12 @@ use crate::faults::{FaultController, FaultDecision};
 pub struct FaultyMetastore {
     inner: MetastoreServiceClient,
     controller: FaultController,
-    clock: Arc<dyn SimClock>,
 }
 
 impl FaultyMetastore {
-    /// Wraps `inner` with fault injection driven by `controller` and `clock`.
-    pub fn new(
-        inner: MetastoreServiceClient,
-        controller: FaultController,
-        clock: Arc<dyn SimClock>,
-    ) -> Self {
-        Self {
-            inner,
-            controller,
-            clock,
-        }
+    /// Wraps `inner` with fault injection driven by `controller`.
+    pub fn new(inner: MetastoreServiceClient, controller: FaultController) -> Self {
+        Self { inner, controller }
     }
 
     /// Returns the unwrapped [`MetastoreServiceClient`] (for oracle ground-truth reads).
@@ -74,22 +62,17 @@ impl FaultyMetastore {
         &self.controller
     }
 
-    /// Returns the [`SimClock`] used for latency injection.
-    pub fn clock(&self) -> &Arc<dyn SimClock> {
-        &self.clock
-    }
-
     async fn apply_fault(&self, operation: &'static str) -> MetastoreResult<()> {
         match self.controller.decide() {
             FaultDecision::Proceed { latency } => {
                 if !latency.is_zero() {
-                    self.clock.sleep(latency).await;
+                    tokio::time::sleep(latency).await;
                 }
                 Ok(())
             }
             FaultDecision::InjectTransientError { latency } => {
                 if !latency.is_zero() {
-                    self.clock.sleep(latency).await;
+                    tokio::time::sleep(latency).await;
                 }
                 Err(MetastoreError::Unavailable(format!(
                     "simulated metastore outage on `{operation}`"
@@ -97,7 +80,7 @@ impl FaultyMetastore {
             }
             FaultDecision::InjectTimeout { latency } => {
                 if !latency.is_zero() {
-                    self.clock.sleep(latency).await;
+                    tokio::time::sleep(latency).await;
                 }
                 Err(MetastoreError::Timeout(format!(
                     "simulated metastore timeout on `{operation}`"
@@ -355,21 +338,12 @@ impl MetastoreService for FaultyMetastore {
 pub struct FaultyMetastoreFactory {
     inner: Box<dyn MetastoreFactory>,
     controller: FaultController,
-    clock: Arc<dyn SimClock>,
 }
 
 impl FaultyMetastoreFactory {
     /// Wraps an existing [`MetastoreFactory`] (for example `FileBackedMetastoreFactory`).
-    pub fn new(
-        inner: Box<dyn MetastoreFactory>,
-        controller: FaultController,
-        clock: Arc<dyn SimClock>,
-    ) -> Self {
-        Self {
-            inner,
-            controller,
-            clock,
-        }
+    pub fn new(inner: Box<dyn MetastoreFactory>, controller: FaultController) -> Self {
+        Self { inner, controller }
     }
 }
 
@@ -386,8 +360,7 @@ impl MetastoreFactory for FaultyMetastoreFactory {
         options: MetastoreFactoryOptions,
     ) -> Result<MetastoreServiceClient, MetastoreResolverError> {
         let client = self.inner.resolve(metastore_config, uri, options).await?;
-        let wrapped =
-            FaultyMetastore::new(client, self.controller.clone(), Arc::clone(&self.clock));
+        let wrapped = FaultyMetastore::new(client, self.controller.clone());
         Ok(MetastoreServiceClient::new(wrapped))
     }
 }

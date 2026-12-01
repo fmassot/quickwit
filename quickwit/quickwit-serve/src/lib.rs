@@ -63,10 +63,13 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use quickwit_actors::{ActorExitStatus, ActorHandle, Mailbox, SpawnContext, Universe};
 use quickwit_cluster::{
-    Cluster, ClusterChange, ClusterChangeStream, ClusterNode, GossipTransport, ListenerHandle,
-    default_gossip_transport, start_cluster_service_with_transport,
+    Cluster, ClusterChange, ClusterChangeStream, ClusterNode, ClusterRuntimeOptions,
+    GossipTransport, ListenerHandle, default_gossip_transport,
+    start_cluster_service_with_transport,
 };
+use quickwit_common::clock::{Clock, SystemClock};
 use quickwit_common::pubsub::{EventBroker, EventSubscriptionHandle};
+use quickwit_common::rand::RngProvider;
 use quickwit_common::rate_limiter::RateLimiterSettings;
 use quickwit_common::runtimes::RuntimesConfig;
 use quickwit_common::tower::{
@@ -569,7 +572,7 @@ async fn shutdown_signal_handler(
     actor_exit_statuses
 }
 
-/// Pluggable network transport dependencies injected into [`serve_quickwit_with_transport`].
+/// Pluggable network transport dependencies injected into [`ServeEnv`].
 pub struct ServeTransport {
     /// Resolves bind addresses for the gRPC, REST, and health-check servers.
     pub listener_resolver: Arc<dyn NetListenerResolver>,
@@ -577,9 +580,20 @@ pub struct ServeTransport {
     pub channel_factory: ChannelFactory,
     /// Chitchat gossip transport (UDP in production, simulated in DST).
     pub chitchat_transport: Box<dyn GossipTransport>,
+}
+
+/// Pluggable runtime environment (network transport, actor runtime handle, clock, and RNG)
+/// injected into [`serve_quickwit_with_env`].
+pub struct ServeEnv {
+    /// Network transport dependencies (listeners, peer gRPC connector, Chitchat gossip).
+    pub transport: ServeTransport,
     /// Optional explicit Tokio runtime handle for the node's actor [`Universe`].
     /// When `None` (production default), actors use the process-global runtime pool.
     pub actor_runtime_handle_opt: Option<tokio::runtime::Handle>,
+    /// Injectable clock used for `GenerationId` and deterministic cluster time.
+    pub clock: Arc<dyn Clock>,
+    /// Injectable RNG provider used for deterministic peer selection in DST.
+    pub rng: RngProvider,
 }
 
 pub async fn serve_quickwit(
@@ -592,39 +606,48 @@ pub async fn serve_quickwit(
     env_filter_reload_fn: EnvFilterReloadFn,
 ) -> anyhow::Result<HashMap<String, ActorExitStatus>> {
     let channel_factory = ChannelFactory::for_grpc(&node_config.grpc_config)?;
-    let transport = ServeTransport {
-        listener_resolver: Arc::new(TcpToNetListenerResolver::new(tcp_listener_resolver)),
-        channel_factory,
-        chitchat_transport: default_gossip_transport(),
+    let serve_env = ServeEnv {
+        transport: ServeTransport {
+            listener_resolver: Arc::new(TcpToNetListenerResolver::new(tcp_listener_resolver)),
+            channel_factory,
+            chitchat_transport: default_gossip_transport(),
+        },
         actor_runtime_handle_opt: None,
+        clock: Arc::new(SystemClock),
+        rng: RngProvider::os(),
     };
-    serve_quickwit_with_transport(
+    serve_quickwit_with_env(
         node_config,
         runtimes_config,
         metastore_resolver,
         storage_resolver,
-        transport,
+        serve_env,
         shutdown_signal,
         env_filter_reload_fn,
     )
     .await
 }
 
-/// Starts a Quickwit node with custom network transports (for example `turmoil` in DST).
-pub async fn serve_quickwit_with_transport(
+/// Starts a Quickwit node with an injected [`ServeEnv`] (for example `turmoil` + `VirtualClock`
+/// + seeded `RngProvider` in DST).
+pub async fn serve_quickwit_with_env(
     node_config: NodeConfig,
     runtimes_config: RuntimesConfig,
     metastore_resolver: MetastoreResolver,
     storage_resolver: StorageResolver,
-    transport: ServeTransport,
+    serve_env: ServeEnv,
     shutdown_signal: BoxFutureInfaillible<()>,
     env_filter_reload_fn: EnvFilterReloadFn,
 ) -> anyhow::Result<HashMap<String, ActorExitStatus>> {
-    let tcp_listener_resolver = transport.listener_resolver;
+    let tcp_listener_resolver = serve_env.transport.listener_resolver;
     let cluster = start_cluster_service_with_transport(
         &node_config,
-        transport.chitchat_transport.as_ref(),
-        transport.channel_factory,
+        serve_env.transport.chitchat_transport.as_ref(),
+        serve_env.transport.channel_factory,
+        ClusterRuntimeOptions {
+            clock: serve_env.clock,
+            rng: serve_env.rng,
+        },
     )
     .await
     .context("failed to start cluster service")?;
@@ -632,7 +655,7 @@ pub async fn serve_quickwit_with_transport(
     let event_broker = EventBroker::default();
     let indexer_pool = IndexerPool::default();
     let ingester_pool = IngesterPool::default();
-    let universe = match transport.actor_runtime_handle_opt {
+    let universe = match serve_env.actor_runtime_handle_opt {
         Some(runtime_handle) => Universe::with_runtime_handle(runtime_handle),
         None => Universe::new(),
     };

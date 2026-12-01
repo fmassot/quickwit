@@ -20,6 +20,7 @@ mod env;
 #[cfg(feature = "jemalloc-profiled")]
 pub(crate) mod alloc_tracker;
 pub mod binary_heap;
+pub mod clock;
 mod cpus;
 pub mod fs;
 pub mod io;

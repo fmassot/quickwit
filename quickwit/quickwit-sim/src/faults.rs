@@ -38,7 +38,7 @@ use quickwit_storage::{
 use rand::RngExt;
 use tokio::io::AsyncRead;
 
-use crate::env::{SimClock, SimRng, SimSeed};
+use crate::env::{SimRng, SimSeed};
 
 /// Configurable fault probabilities and latency bounds applied to a backend.
 #[derive(Clone, Debug, Default)]
@@ -230,21 +230,12 @@ impl FaultController {
 pub struct FaultyStorage {
     inner: Arc<dyn Storage>,
     controller: FaultController,
-    clock: Arc<dyn SimClock>,
 }
 
 impl FaultyStorage {
-    /// Wraps `inner` with fault injection driven by `controller` and `clock`.
-    pub fn new(
-        inner: Arc<dyn Storage>,
-        controller: FaultController,
-        clock: Arc<dyn SimClock>,
-    ) -> Self {
-        Self {
-            inner,
-            controller,
-            clock,
-        }
+    /// Wraps `inner` with fault injection driven by `controller`.
+    pub fn new(inner: Arc<dyn Storage>, controller: FaultController) -> Self {
+        Self { inner, controller }
     }
 
     /// Returns the wrapped [`Storage`] instance (for oracle inspection bypassing faults).
@@ -257,22 +248,17 @@ impl FaultyStorage {
         &self.controller
     }
 
-    /// Returns the [`SimClock`] used to sleep for simulated latency.
-    pub fn clock(&self) -> &Arc<dyn SimClock> {
-        &self.clock
-    }
-
     async fn apply_fault(&self, operation: &'static str) -> StorageResult<()> {
         match self.controller.decide() {
             FaultDecision::Proceed { latency } => {
                 if !latency.is_zero() {
-                    self.clock.sleep(latency).await;
+                    tokio::time::sleep(latency).await;
                 }
                 Ok(())
             }
             FaultDecision::InjectTransientError { latency } => {
                 if !latency.is_zero() {
-                    self.clock.sleep(latency).await;
+                    tokio::time::sleep(latency).await;
                 }
                 Err(StorageErrorKind::Service.with_error(anyhow::anyhow!(
                     "simulated transient error on `{operation}`"
@@ -280,7 +266,7 @@ impl FaultyStorage {
             }
             FaultDecision::InjectTimeout { latency } => {
                 if !latency.is_zero() {
-                    self.clock.sleep(latency).await;
+                    tokio::time::sleep(latency).await;
                 }
                 Err(StorageErrorKind::Timeout
                     .with_error(anyhow::anyhow!("simulated timeout on `{operation}`")))
@@ -416,21 +402,12 @@ impl Storage for FaultyStorage {
 pub struct FaultyStorageFactory {
     inner: Box<dyn StorageFactory>,
     controller: FaultController,
-    clock: Arc<dyn SimClock>,
 }
 
 impl FaultyStorageFactory {
     /// Wraps an existing [`StorageFactory`] (for example `RamStorageFactory`).
-    pub fn new(
-        inner: Box<dyn StorageFactory>,
-        controller: FaultController,
-        clock: Arc<dyn SimClock>,
-    ) -> Self {
-        Self {
-            inner,
-            controller,
-            clock,
-        }
+    pub fn new(inner: Box<dyn StorageFactory>, controller: FaultController) -> Self {
+        Self { inner, controller }
     }
 }
 
@@ -442,7 +419,7 @@ impl StorageFactory for FaultyStorageFactory {
 
     async fn resolve(&self, uri: &Uri) -> Result<Arc<dyn Storage>, StorageResolverError> {
         let storage = self.inner.resolve(uri).await?;
-        let wrapped = FaultyStorage::new(storage, self.controller.clone(), Arc::clone(&self.clock));
+        let wrapped = FaultyStorage::new(storage, self.controller.clone());
         Ok(Arc::new(wrapped))
     }
 }
@@ -451,34 +428,17 @@ impl StorageFactory for FaultyStorageFactory {
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::Duration;
 
-    use async_trait::async_trait;
     use quickwit_storage::{RamStorage, Storage, StorageErrorKind};
 
     use super::*;
-
-    #[derive(Debug)]
-    struct InstantClock;
-
-    #[async_trait]
-    impl SimClock for InstantClock {
-        fn now_instant(&self) -> Instant {
-            Instant::now()
-        }
-
-        fn now_system(&self) -> SystemTime {
-            SystemTime::now()
-        }
-
-        async fn sleep(&self, _duration: Duration) {}
-    }
 
     #[tokio::test]
     async fn test_faulty_storage_counters_and_outage() {
         let ram = Arc::new(RamStorage::default());
         let controller = FaultController::new(SimSeed(42));
-        let storage = FaultyStorage::new(ram, controller.clone(), Arc::new(InstantClock));
+        let storage = FaultyStorage::new(ram, controller.clone());
 
         storage
             .put(Path::new("split-1"), Box::new(b"hello-world".to_vec()))

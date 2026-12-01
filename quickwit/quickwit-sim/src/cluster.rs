@@ -27,7 +27,8 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use quickwit_common::uri::Uri;
 use quickwit_config::NodeConfig;
@@ -116,7 +117,7 @@ impl HostSpec {
     }
 }
 
-/// Callback interface bridging [`SimCluster`] to `quickwit_serve::serve_quickwit_with_transport`.
+/// Callback interface bridging [`SimCluster`] to `quickwit_serve::serve_quickwit_with_env`.
 ///
 /// Invoked on initial host boot and on every [`SimCluster::bounce_host`] restart so each
 /// simulated host boots cleanly inside its own `turmoil` runtime.
@@ -302,13 +303,28 @@ impl SimCluster {
             let metastore_resolver = self.env.metastore_resolver();
             let listener_resolver = self.env.network.listener_resolver_for_host(host_id);
             let tcp_connector = self.env.network.connector_for_host(host_id);
-            let clock = Arc::clone(&self.env.clock);
+            let chitchat_transport_factory = self
+                .env
+                .network
+                .chitchat_transport_factory_for_host(host_id);
             let seed = self.env.seed;
             let host_id_clone = host_id.clone();
+            let boot_counter = Arc::new(AtomicU64::new(0));
 
             self.env.network.register_host(
                 host_id,
                 Box::new(move || {
+                    let boot_num = boot_counter.fetch_add(1, Ordering::SeqCst);
+                    // Advance each boot's deterministic epoch by 1 hour so `GenerationId` is
+                    // strictly monotonic across `crash_host` + `bounce_host` cycles while
+                    // remaining 100% repeatable for the same `SIM_SEED`.
+                    let host_epoch = UNIX_EPOCH
+                        + Duration::from_secs(
+                            crate::VirtualClock::DEFAULT_EPOCH_SECS + boot_num * 3600,
+                        );
+                    let host_clock = Arc::new(crate::VirtualClock::new(host_epoch));
+                    let boot_label = format!("{}-boot-{boot_num}", host_id_clone.as_str());
+                    let boot_seed = seed.derive_sub_seed(&boot_label);
                     let node_env = NodeEnvironment {
                         runtimes_config: quickwit_common::runtimes::RuntimesConfig {
                             num_threads_non_blocking: 1,
@@ -318,9 +334,9 @@ impl SimCluster {
                         metastore_resolver: metastore_resolver.clone(),
                         listener_resolver: Arc::clone(&listener_resolver),
                         tcp_connector: Arc::clone(&tcp_connector),
-                        chitchat_transport: Box::new(crate::TurmoilChitchatTransport),
-                        clock: Arc::clone(&clock),
-                        rng: crate::SimRng::from_seed(seed.derive_sub_seed(host_id_clone.as_str())),
+                        chitchat_transport: chitchat_transport_factory(),
+                        clock: host_clock,
+                        rng: crate::RngProvider::seeded(boot_seed.0),
                     };
                     spawner.build_node_future(node_config.clone(), node_env)
                 }),
