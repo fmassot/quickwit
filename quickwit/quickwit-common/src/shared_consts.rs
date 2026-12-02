@@ -73,6 +73,10 @@ pub const INGESTER_STATUS_KEY: &str = "ingester.status";
 /// Prefix used in chitchat to broadcast per-source ingester capacity scores and open shard counts.
 pub const INGESTER_CAPACITY_SCORE_PREFIX: &str = "ingester.capacity_score:";
 
+/// Key used in chitchat to broadcast the node-level WAL capacity score (`0..=10`) of an ingester,
+/// independent of whether the ingester currently hosts any open shards.
+pub const INGESTER_NODE_CAPACITY_SCORE_KEY: &str = "ingester.node_capacity_score";
+
 /// File name for the encoded list of fields in the split
 pub const SPLIT_FIELDS_FILE_NAME: &str = "split_fields";
 

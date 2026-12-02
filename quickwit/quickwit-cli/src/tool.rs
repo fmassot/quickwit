@@ -961,6 +961,7 @@ async fn create_empty_cluster(config: &NodeConfig) -> anyhow::Result<Cluster> {
         indexing_tasks: Vec::new(),
         indexing_cpu_capacity: CpuCapacity::zero(),
         ingester_status: IngesterStatus::default(),
+        ingester_capacity_score: None,
         availability_zone: None,
         enable_standalone_compactors: false,
     };

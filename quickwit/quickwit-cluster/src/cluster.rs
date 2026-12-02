@@ -774,6 +774,7 @@ impl<'a> TestClusterBuilder<'a> {
                 indexing_tasks: Vec::new(),
                 indexing_cpu_capacity: PIPELINE_FULL_CAPACITY,
                 ingester_status: IngesterStatus::default(),
+                ingester_capacity_score: None,
                 availability_zone: None,
                 enable_standalone_compactors: false,
             },

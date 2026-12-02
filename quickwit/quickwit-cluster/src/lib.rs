@@ -136,6 +136,7 @@ pub async fn start_cluster_service(node_config: &NodeConfig) -> anyhow::Result<C
         indexing_tasks,
         indexing_cpu_capacity,
         ingester_status: IngesterStatus::default(),
+        ingester_capacity_score: None,
         availability_zone: node_config.availability_zone.clone(),
         enable_standalone_compactors: node_config.enable_standalone_compactors,
     };

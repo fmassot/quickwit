@@ -18,7 +18,9 @@ use anyhow::{Context, Result};
 use bytesize::ByteSize;
 use quickwit_cluster::{Cluster, GenerationId, ListenerHandle};
 use quickwit_common::pubsub::{Event, EventBroker};
-use quickwit_common::shared_consts::INGESTER_CAPACITY_SCORE_PREFIX;
+use quickwit_common::shared_consts::{
+    INGESTER_CAPACITY_SCORE_PREFIX, INGESTER_NODE_CAPACITY_SCORE_KEY,
+};
 use quickwit_proto::ingest::ingester::IngesterStatus;
 use quickwit_proto::types::{NodeId, SourceUid};
 use serde::{Deserialize, Serialize};
@@ -119,6 +121,13 @@ impl BroadcastIngesterCapacityScoreTask {
         open_shard_counts: &OpenShardCounts,
         previous_sources: &BTreeSet<SourceUid>,
     ) -> BTreeSet<SourceUid> {
+        // Always broadcast the node-level WAL capacity score even when `open_shard_counts` is
+        // empty (for example, when idle shards closed while the WAL is still blocked from
+        // truncating) so the control plane avoids placing new shards on a zero-capacity node.
+        self.cluster
+            .set_self_key_value(INGESTER_NODE_CAPACITY_SCORE_KEY, capacity_score.to_string())
+            .await;
+
         let mut current_sources = BTreeSet::new();
 
         for (index_uid, source_id, open_shard_count) in open_shard_counts {
@@ -327,11 +336,18 @@ mod tests {
         assert_eq!(parsed.open_shard_count, 3);
 
         // Cycle 2: source disappears. Broadcasts 0 with TTL, key still exists.
-        let _current = task.broadcast_capacity(7, &vec![], &current).await;
+        let _current = task.broadcast_capacity(0, &vec![], &current).await;
 
         let value = cluster.get_self_key_value(&key).await.unwrap();
         let parsed: IngesterCapacityScore = serde_json::from_str(&value).unwrap();
-        assert_eq!(parsed.capacity_score, 7);
+        assert_eq!(parsed.capacity_score, 0);
         assert_eq!(parsed.open_shard_count, 0);
+
+        // Node-level capacity score key is still broadcast even with zero open shards.
+        let node_cap_value = cluster
+            .get_self_key_value(INGESTER_NODE_CAPACITY_SCORE_KEY)
+            .await
+            .unwrap();
+        assert_eq!(node_cap_value, "0");
     }
 }
