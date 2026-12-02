@@ -45,15 +45,22 @@ impl IngesterNode {
         ingester_pool: &IngesterPool,
         unavailable_ingesters: &mut HashSet<NodeId>,
     ) -> bool {
-        if self.capacity_score == 0 || self.open_shard_count == 0 {
+        if self.open_shard_count == 0 {
             return false;
         }
         if unavailable_ingesters.contains(&self.node_id) {
             return false;
         }
+        if self.capacity_score == 0 {
+            // Report zero-capacity ingesters as unavailable to the control plane so
+            // `GetOrCreateOpenShards` skips them instead of returning the exact same shard on a
+            // full ingester and trapping the router in a 429 death loop.
+            unavailable_ingesters.insert(self.node_id.clone());
+            return false;
+        }
         let Some(ingester) = ingester_pool
             .get(&self.node_id)
-            .filter(|ingester| ingester.status.is_ready())
+            .filter(|ingester| ingester.is_ready_with_capacity())
         else {
             unavailable_ingesters.insert(self.node_id.clone());
             return false;
@@ -114,7 +121,9 @@ fn is_ingester_eligible(
         && node.open_shard_count > 0
         && ingester_pool
             .get(&node.node_id)
-            .map(|entry| entry.status.is_ready() && entry.generation_id == node.generation_id)
+            .map(|entry| {
+                entry.is_ready_with_capacity() && entry.generation_id == node.generation_id
+            })
             .unwrap_or(false)
         && !unavailable_ingesters.contains(&node.node_id)
 }
@@ -364,6 +373,7 @@ mod tests {
             status: IngesterStatus::Ready,
             availability_zone: availability_zone.map(AvailabilityZone::from),
             generation_id: GenerationId::from(1u64),
+            capacity_score: None,
         }
     }
 
@@ -393,15 +403,23 @@ mod tests {
         let pool = IngesterPool::default();
         pool.insert(NodeId::from_str("node-1"), mocked_ingester(None));
 
-        // No capacity or no open shards: not a routing candidate, not reported as unavailable.
+        // No open shards: not a routing candidate, not reported as unavailable.
         let mut unavailable_ingesters = HashSet::new();
-        assert!(
-            !ingester_node("node-1", 0, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
-        );
         assert!(
             !ingester_node("node-1", 5, 0).is_routing_candidate(&pool, &mut unavailable_ingesters)
         );
         assert!(unavailable_ingesters.is_empty());
+
+        // Open shards with capacity_score == 0: not a routing candidate and reported as
+        // unavailable so the control plane opens/returns a shard on another ingester.
+        assert!(
+            !ingester_node("node-1", 0, 3).is_routing_candidate(&pool, &mut unavailable_ingesters)
+        );
+        assert_eq!(
+            unavailable_ingesters,
+            HashSet::from([NodeId::from_str("node-1")])
+        );
+        unavailable_ingesters.clear();
 
         // Open shards and a ready ingester: open, not reported as unavailable.
         assert!(
@@ -635,7 +653,8 @@ mod tests {
             &mut unavailable_ingesters
         ));
 
-        // Node with capacity_score=0 is not eligible and is not reported as unavailable.
+        // Node with capacity_score=0 and open shards is not eligible and IS reported as
+        // unavailable so the control plane skips it instead of looping on the same full node.
         table.apply_capacity_update(
             NodeId::from_str("node-2"),
             GenerationId::from(1u64),
@@ -654,7 +673,7 @@ mod tests {
         ));
         assert_eq!(
             unavailable_ingesters,
-            HashSet::from([NodeId::from_str("node-1")])
+            HashSet::from([NodeId::from_str("node-1"), NodeId::from_str("node-2")])
         );
     }
 

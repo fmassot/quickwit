@@ -174,7 +174,9 @@ fn eligible_ingesters(
     ingester_pool
         .keys_values()
         .into_iter()
-        .filter(|(id, ingester)| ingester.status.is_ready() && !unavailable_ingesters.contains(id))
+        .filter(|(id, ingester)| {
+            ingester.is_ready_with_capacity() && !unavailable_ingesters.contains(id)
+        })
         .map(|(node_id, ingester)| EligibleIngester {
             num_open_shards: AtomicUsize::new(
                 num_open_shards_by_ingester_id
@@ -346,12 +348,12 @@ async fn open_shards_on_metastore_and_model(
     Ok(open_shards_response)
 }
 
-/// Returns `true` if the ingester is available, i.e. in the ingester pool and ready to serve
-/// requests.
+/// Returns `true` if the ingester is available, i.e. in the ingester pool, ready to serve
+/// requests, and not reporting zero WAL capacity.
 fn is_ingester_available_and_ready(ingester_pool: &IngesterPool, ingester_id: &str) -> bool {
     ingester_pool
         .get(ingester_id)
-        .map(|ingester| ingester.status.is_ready())
+        .map(|ingester| ingester.is_ready_with_capacity())
         .unwrap_or(false)
 }
 
@@ -1414,7 +1416,7 @@ impl IngestController {
         let mut retiring_ingesters: HashSet<NodeId> = HashSet::new();
 
         for (ingester_id, ingester) in self.ingester_pool.keys_values() {
-            if ingester.status.is_ready() {
+            if ingester.is_ready_with_capacity() {
                 shards_by_ready_ingester_id.insert(ingester_id, Vec::new());
             } else if ingester.status == IngesterStatus::Retiring {
                 retiring_ingesters.insert(ingester_id);
@@ -1642,6 +1644,7 @@ mod tests {
             status,
             availability_zone: availability_zone.map(AvailabilityZone::from),
             generation_id: GenerationId::from(1u64),
+            capacity_score: None,
         }
     }
 
@@ -2082,6 +2085,7 @@ mod tests {
                 status: IngesterStatus::Retiring,
                 availability_zone: None,
                 generation_id: quickwit_cluster::GenerationId::from(1u64),
+                capacity_score: None,
             },
         );
         let open_shard_opt =
@@ -2695,6 +2699,7 @@ mod tests {
                     status: IngesterStatus::Ready,
                     availability_zone: Some(AvailabilityZone::from(zone)),
                     generation_id: GenerationId::from(1u64),
+                    capacity_score: None,
                 },
             );
         }
@@ -4577,6 +4582,7 @@ mod tests {
                 status: IngesterStatus::Ready,
                 availability_zone: None,
                 generation_id: quickwit_cluster::GenerationId::from(1u64),
+                capacity_score: None,
             };
             ingester_pool.insert(NodeId::from_str(ingester_id), ingester);
         }
@@ -4595,6 +4601,7 @@ mod tests {
                 status: IngesterStatus::Retiring,
                 availability_zone: None,
                 generation_id: quickwit_cluster::GenerationId::from(1u64),
+                capacity_score: None,
             };
             ingester_pool.insert(NodeId::from_str(ingester_id), ingester);
         }
@@ -4737,6 +4744,7 @@ mod tests {
                     status: IngesterStatus::Decommissioned,
                     availability_zone: None,
                     generation_id: quickwit_cluster::GenerationId::from(1u64),
+                    capacity_score: None,
                 };
                 ingester_pool.insert(NodeId::from_str(ingester_id), ingester);
             }
@@ -4770,5 +4778,66 @@ mod tests {
         test_compute_shards_to_rebalance_aux(&[1, 1], &[], &[3]);
         test_compute_shards_to_rebalance_aux(&[0, 0, 0], &[], &[5]);
         test_compute_shards_to_rebalance_aux(&[2], &[], &[1, 2]);
+    }
+
+    #[test]
+    fn test_zero_capacity_ingester_excluded_from_model_lookup_and_placement() {
+        let mut model = ControlPlaneModel::default();
+        let index_metadata = IndexMetadata::for_test("test-index", "ram:///indexes/test-index");
+        let index_uid = index_metadata.index_uid.clone();
+        model.add_index(index_metadata);
+
+        let stuck_ingester = NodeId::from_str("ingester-stuck");
+        let healthy_ingester = NodeId::from_str("ingester-healthy");
+
+        // Place the sole open shard on the stuck ingester.
+        let open_shard = Shard {
+            index_uid: Some(index_uid.clone()),
+            source_id: "test-source".to_string(),
+            shard_id: Some(ShardId::from(1)),
+            ingester_id: stuck_ingester.to_string(),
+            shard_state: ShardState::Open as i32,
+            ..Default::default()
+        };
+        let source_id = "test-source".to_string();
+        model.insert_shards(&index_uid, &source_id, vec![open_shard]);
+
+        let ingester_pool = IngesterPool::default();
+        ingester_pool.insert(
+            stuck_ingester.clone(),
+            IngesterPoolEntry {
+                capacity_score: Some(0),
+                ..IngesterPoolEntry::mocked_ingester()
+            },
+        );
+        ingester_pool.insert(
+            healthy_ingester.clone(),
+            IngesterPoolEntry {
+                capacity_score: Some(8),
+                ..IngesterPoolEntry::mocked_ingester()
+            },
+        );
+
+        // Even with empty `unavailable_ingesters`, `get_open_shard_from_model` skips the
+        // zero-capacity ingester so the control plane opens a replacement on a healthy node
+        // instead of returning the stuck shard in a 429 death loop.
+        let subrequest = GetOrCreateOpenShardsSubrequest {
+            subrequest_id: 0,
+            index_id: "test-index".to_string(),
+            source_id: "test-source".to_string(),
+        };
+        let found =
+            get_open_shard_from_model(&subrequest, &model, &ingester_pool, &FnvHashSet::default())
+                .unwrap();
+        assert!(
+            found.is_none(),
+            "expected zero-capacity ingester shard to be skipped, got {found:?}"
+        );
+
+        // New shard placement must also exclude the zero-capacity ingester (even if it has
+        // zero open shards and would otherwise look like the least loaded node).
+        let eligible = eligible_ingesters(&ingester_pool, &FnvHashSet::default(), &model, false);
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].node_id, healthy_ingester);
     }
 }

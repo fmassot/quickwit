@@ -69,9 +69,23 @@ pub struct IngesterPoolEntry {
     pub status: IngesterStatus,
     pub availability_zone: Option<AvailabilityZone>,
     pub generation_id: GenerationId,
+    /// Node-level WAL capacity score (`0..=10`) broadcast by the ingester via Chitchat.
+    /// `None` when not yet reported (or from older nodes during rolling upgrades) and treated
+    /// as having capacity (`has_capacity() == true`).
+    pub capacity_score: Option<usize>,
 }
 
 impl IngesterPoolEntry {
+    /// Returns `true` when this ingester has not reported zero WAL capacity (`Some(0)`).
+    pub fn has_capacity(&self) -> bool {
+        self.capacity_score != Some(0)
+    }
+
+    /// Returns `true` when this ingester is ready and has available WAL capacity.
+    pub fn is_ready_with_capacity(&self) -> bool {
+        self.status.is_ready() && self.has_capacity()
+    }
+
     #[cfg(any(test, feature = "testsuite"))]
     pub fn ready_with_client(client: IngesterServiceClient) -> Self {
         IngesterPoolEntry {
@@ -79,6 +93,7 @@ impl IngesterPoolEntry {
             status: IngesterStatus::Ready,
             availability_zone: None,
             generation_id: GenerationId::from(1u64),
+            capacity_score: None,
         }
     }
 
@@ -89,6 +104,7 @@ impl IngesterPoolEntry {
             status: IngesterStatus::Ready,
             availability_zone: None,
             generation_id: GenerationId::from(1u64),
+            capacity_score: None,
         }
     }
 }

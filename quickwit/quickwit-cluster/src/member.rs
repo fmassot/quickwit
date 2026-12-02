@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use anyhow::Context;
 use chitchat::{ChitchatId, NodeState, Version};
-use quickwit_common::shared_consts::INGESTER_STATUS_KEY;
+use quickwit_common::shared_consts::{INGESTER_NODE_CAPACITY_SCORE_KEY, INGESTER_STATUS_KEY};
 use quickwit_proto::indexing::{CpuCapacity, IndexingTask};
 use quickwit_proto::ingest::ingester::IngesterStatus;
 use quickwit_proto::types::{AvailabilityZone, NodeId};
@@ -52,6 +52,8 @@ pub(crate) trait NodeStateExt {
     fn size_bytes(&self) -> usize;
 
     fn ingester_status(&self) -> IngesterStatus;
+
+    fn ingester_capacity_score(&self) -> Option<usize>;
 
     fn availability_zone(&self) -> Option<AvailabilityZone>;
 
@@ -93,6 +95,11 @@ impl NodeStateExt for NodeState {
             .unwrap_or(IngesterStatus::Ready)
     }
 
+    fn ingester_capacity_score(&self) -> Option<usize> {
+        self.get(INGESTER_NODE_CAPACITY_SCORE_KEY)
+            .and_then(|value| value.parse::<usize>().ok())
+    }
+
     fn availability_zone(&self) -> Option<AvailabilityZone> {
         self.get(AVAILABILITY_ZONE_KEY).map(AvailabilityZone::from)
     }
@@ -129,6 +136,9 @@ pub struct ClusterMember {
     /// Status of the ingester service running on the node. `IngesterStatus::Unspecified` if the
     /// node is not an ingester.
     pub ingester_status: IngesterStatus,
+    /// Node-level WAL capacity score (`0..=10`) reported by the ingester via Chitchat.
+    /// `None` if not yet published (or on older nodes during rolling upgrades).
+    pub ingester_capacity_score: Option<usize>,
     /// Whether the node is ready to serve requests.
     pub is_ready: bool,
     /// Availability zone the node is running in, if enabled.
@@ -203,6 +213,7 @@ pub(crate) fn build_cluster_member(
     let indexing_tasks = parse_indexing_tasks(node_state);
     let indexing_cpu_capacity = parse_indexing_cpu_capacity(node_state);
     let ingester_status = node_state.ingester_status();
+    let ingester_capacity_score = node_state.ingester_capacity_score();
     let availability_zone = node_state.availability_zone();
     let enable_standalone_compactors = node_state.enable_standalone_compactors();
 
@@ -216,6 +227,7 @@ pub(crate) fn build_cluster_member(
         indexing_tasks,
         indexing_cpu_capacity,
         ingester_status,
+        ingester_capacity_score,
         availability_zone,
         enable_standalone_compactors,
     };

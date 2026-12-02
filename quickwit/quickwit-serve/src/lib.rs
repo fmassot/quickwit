@@ -1232,11 +1232,14 @@ fn setup_ingester_pool(
                     );
                     Some(change)
                 }
-                // only update the ingester pool when the ingester status changes, to avoid
-                // unnecessary churn
+                // Only update the ingester pool when the ingester status changes or when the node
+                // transitions into/out of zero WAL capacity, avoiding unnecessary channel churn on
+                // normal capacity score fluctuations.
                 ClusterChange::Update { previous, updated }
                     if updated.is_indexer()
-                        && previous.ingester_status != updated.ingester_status =>
+                        && (previous.ingester_status != updated.ingester_status
+                            || (previous.ingester_capacity_score == Some(0))
+                                != (updated.ingester_capacity_score == Some(0))) =>
                 {
                     let change = build_ingester_insert_change(
                         &updated,
@@ -1275,6 +1278,7 @@ fn build_ingester_insert_change(
         status: node.ingester_status,
         availability_zone: node.availability_zone(),
         generation_id: node.generation_id,
+        capacity_score: node.ingester_capacity_score,
     };
     Change::Insert(node_id, pool_entry)
 }
