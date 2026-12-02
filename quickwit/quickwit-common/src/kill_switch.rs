@@ -15,6 +15,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use tokio::sync::Notify;
 use tracing::{debug, error};
 
 #[derive(Clone, Default)]
@@ -26,6 +27,7 @@ struct Inner {
     alive: AtomicBool,
     fault: OnceLock<Arc<anyhow::Error>>,
     children: Mutex<Vec<Weak<Inner>>>,
+    killed_notify: Notify,
 }
 
 impl Default for Inner {
@@ -34,6 +36,7 @@ impl Default for Inner {
             alive: AtomicBool::new(true),
             fault: OnceLock::new(),
             children: Mutex::default(),
+            killed_notify: Notify::new(),
         }
     }
 }
@@ -51,7 +54,7 @@ fn garbage_collect(children: &mut Vec<Weak<Inner>>) {
 
 impl KillSwitch {
     pub fn is_alive(&self) -> bool {
-        self.inner.alive.load(Ordering::Relaxed)
+        self.inner.alive.load(Ordering::Acquire)
     }
 
     pub fn is_dead(&self) -> bool {
@@ -60,6 +63,20 @@ impl KillSwitch {
 
     pub fn kill(&self) {
         self.inner.kill();
+    }
+
+    /// Resolves once this kill switch (or any ancestor kill switch) has been activated.
+    pub async fn wait_for_kill(&self) {
+        let notified = self.inner.killed_notify.notified();
+        tokio::pin!(notified);
+        // Explicitly register the waiter in `Notify`'s waitlist *before* checking `is_dead()`.
+        // Without `enable()`, a concurrent `kill()` -> `notify_waiters()` between `is_dead()`
+        // and `notified.await` would be lost forever.
+        notified.as_mut().enable();
+        if self.is_dead() {
+            return;
+        }
+        notified.await;
     }
 
     pub fn kill_with_fault(&self, fault: anyhow::Error) {
@@ -97,7 +114,8 @@ impl KillSwitch {
 impl Inner {
     pub fn kill(&self) {
         debug!("kill-switch-activated");
-        self.alive.store(false, Ordering::Relaxed);
+        self.alive.store(false, Ordering::Release);
+        self.killed_notify.notify_waiters();
         let mut lock = self.children.lock().unwrap();
         for weak in lock.drain(..) {
             if let Some(inner) = weak.upgrade() {
@@ -186,5 +204,42 @@ mod tests {
         child_kill_switch.kill();
         assert!(kill_switch.is_alive());
         assert!(child_kill_switch.is_dead());
+    }
+
+    #[tokio::test]
+    async fn test_kill_switch_wait_for_kill() {
+        let parent = KillSwitch::default();
+        let child = parent.child();
+
+        let waiter = tokio::spawn({
+            let child = child.clone();
+            async move {
+                child.wait_for_kill().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        parent.kill();
+        waiter.await.unwrap();
+
+        // Calling wait_for_kill on an already-dead kill switch resolves immediately.
+        child.wait_for_kill().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_kill_switch_wait_for_kill_concurrent_no_lost_wakeup() {
+        for _ in 0..200 {
+            let kill_switch = KillSwitch::default();
+            let waiter = tokio::spawn({
+                let kill_switch = kill_switch.clone();
+                async move {
+                    kill_switch.wait_for_kill().await;
+                }
+            });
+            kill_switch.kill();
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("wait_for_kill must never lose a concurrent kill() wakeup")
+                .unwrap();
+        }
     }
 }
