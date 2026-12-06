@@ -15,12 +15,12 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-pub use prefix::{AutomatonQuery, JsonPathPrefix};
+pub use prefix::{AutomatonQuery, JsonPathPrefix, SharedAutomaton};
 use serde::{Deserialize, Serialize};
 use tantivy::Term;
 use tantivy::schema::{Field, FieldType, JsonObjectOptions, Schema as TantivySchema};
 
-use super::{BuildTantivyAst, BuildTantivyAstContext, QueryAst};
+use super::{AsciiLiteralDfa, BuildTantivyAst, BuildTantivyAstContext, QueryAst};
 use crate::query_ast::TantivyQueryAst;
 use crate::tokenizers::TokenizerManager;
 use crate::{InvalidQuery, find_field_or_hit_dynamic};
@@ -157,23 +157,51 @@ impl RegexQuery {
     }
 }
 
+/// Builds a Tantivy automaton query for `regex`, using a compact [`AsciiLiteralDfa`] when the
+/// pattern is a simple ASCII wildcard and omitting [`JsonPathPrefix`] when `json_path` is absent
+/// or empty.
+pub(crate) fn build_regex_automaton_query(
+    field: Field,
+    json_path: Option<Vec<u8>>,
+    regex: &str,
+) -> anyhow::Result<TantivyQueryAst> {
+    if let Some(dfa) = AsciiLiteralDfa::try_from_regex(regex) {
+        let automaton = Arc::new(dfa);
+        return Ok(wrap_automaton_query(field, json_path, automaton));
+    }
+    let automaton = Arc::new(tantivy_fst::Regex::new(regex)?);
+    Ok(wrap_automaton_query(field, json_path, automaton))
+}
+
+fn wrap_automaton_query<A>(
+    field: Field,
+    json_path: Option<Vec<u8>>,
+    automaton: Arc<A>,
+) -> TantivyQueryAst
+where
+    A: tantivy_fst::Automaton + Send + Sync + 'static,
+    A::State: Clone,
+{
+    match json_path {
+        Some(prefix) if !prefix.is_empty() => AutomatonQuery {
+            field,
+            automaton: Arc::new(JsonPathPrefix { prefix, automaton }),
+        }
+        .into(),
+        _ => AutomatonQuery { field, automaton }.into(),
+    }
+}
+
 impl BuildTantivyAst for RegexQuery {
     fn build_tantivy_ast_impl(
         &self,
         context: &BuildTantivyAstContext,
     ) -> Result<TantivyQueryAst, InvalidQuery> {
         let resolved = self.to_resolved(context.schema, Some(context.tokenizer_manager))?;
-
-        let regex = tantivy_fst::Regex::new(&resolved.regex).context("failed to parse regex")?;
-        let regex_automaton_with_path = JsonPathPrefix {
-            prefix: resolved.json_path.unwrap_or_default(),
-            automaton: regex.into(),
-        };
-        let regex_query_with_path = AutomatonQuery {
-            field: resolved.field,
-            automaton: Arc::new(regex_automaton_with_path),
-        };
-        Ok(regex_query_with_path.into())
+        let query =
+            build_regex_automaton_query(resolved.field, resolved.json_path, &resolved.regex)
+                .context("failed to parse regex")?;
+        Ok(query)
     }
 }
 
@@ -206,9 +234,50 @@ mod prefix {
         PrefixFailed,
     }
 
+    /// Zero-overhead `Clone` adapter allowing an `Arc<A>` automaton to be passed by value to
+    /// term-dictionary stream APIs without wrapping in `JsonPathPrefix`.
+    #[repr(transparent)]
+    pub struct SharedAutomaton<A>(pub Arc<A>);
+
+    impl<A> Clone for SharedAutomaton<A> {
+        fn clone(&self) -> Self {
+            SharedAutomaton(self.0.clone())
+        }
+    }
+
+    impl<A: Automaton> Automaton for SharedAutomaton<A> {
+        type State = A::State;
+
+        #[inline(always)]
+        fn start(&self) -> Self::State {
+            self.0.start()
+        }
+
+        #[inline(always)]
+        fn is_match(&self, state: &Self::State) -> bool {
+            self.0.is_match(state)
+        }
+
+        #[inline(always)]
+        fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+            self.0.accept(state, byte)
+        }
+
+        #[inline(always)]
+        fn can_match(&self, state: &Self::State) -> bool {
+            self.0.can_match(state)
+        }
+
+        #[inline(always)]
+        fn will_always_match(&self, state: &Self::State) -> bool {
+            self.0.will_always_match(state)
+        }
+    }
+
     impl<A: Automaton> Automaton for JsonPathPrefix<A> {
         type State = JsonPathPrefixState<A::State>;
 
+        #[inline(always)]
         fn start(&self) -> Self::State {
             if self.prefix.is_empty() {
                 JsonPathPrefixState::Inner(self.automaton.start())
@@ -217,6 +286,7 @@ mod prefix {
             }
         }
 
+        #[inline(always)]
         fn is_match(&self, state: &Self::State) -> bool {
             match state {
                 JsonPathPrefixState::Prefix(_) => false,
@@ -225,6 +295,7 @@ mod prefix {
             }
         }
 
+        #[inline(always)]
         fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
             match state {
                 JsonPathPrefixState::Prefix(i) => {
@@ -245,6 +316,7 @@ mod prefix {
             }
         }
 
+        #[inline(always)]
         fn can_match(&self, state: &Self::State) -> bool {
             match state {
                 JsonPathPrefixState::Prefix(_) => true,
@@ -253,6 +325,7 @@ mod prefix {
             }
         }
 
+        #[inline(always)]
         fn will_always_match(&self, state: &Self::State) -> bool {
             match state {
                 JsonPathPrefixState::Prefix(_) => false,

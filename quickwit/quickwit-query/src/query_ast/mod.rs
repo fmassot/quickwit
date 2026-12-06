@@ -21,6 +21,7 @@ use tantivy::schema::Schema as TantivySchema;
 
 use crate::tokenizers::TokenizerManager;
 
+mod ascii_literal_dfa;
 mod bool_query;
 mod cache_node;
 mod calc_field_query;
@@ -40,6 +41,7 @@ pub(crate) mod utils;
 mod visitor;
 mod wildcard_query;
 
+pub use ascii_literal_dfa::AsciiLiteralDfa;
 pub use bool_query::BoolQuery;
 pub use cache_node::{CacheNode, CacheState, HitSet, PredicateCache, PredicateCacheInjector};
 pub use calc_field_query::CalcFieldQuery;
@@ -49,7 +51,8 @@ pub use phrase_prefix_query::PhrasePrefixQuery;
 pub use query_features::QueryFeatureCounts;
 pub use range_query::RangeQuery;
 pub use regex_extract_eq::get_or_compile_cached_fst_regex;
-pub use regex_query::{AutomatonQuery, JsonPathPrefix, RegexQuery, ResolvedRegex};
+pub use regex_query::{AutomatonQuery, JsonPathPrefix, RegexQuery, ResolvedRegex, SharedAutomaton};
+pub use tantivy_fst::Automaton as FstAutomaton;
 use tantivy_query_ast::TantivyQueryAst;
 pub use term_query::TermQuery;
 pub use term_set_query::TermSetQuery;
