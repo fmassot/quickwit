@@ -19,6 +19,7 @@ use std::marker::PhantomData;
 use quickwit_common::binary_heap::TopK;
 use quickwit_proto::search::{PartialHit, SortOrder};
 use quickwit_proto::types::SplitId;
+use tantivy::columnar::MonotonicallyMappableToU64;
 use tantivy::{DocId, Score};
 
 use crate::collector::{
@@ -94,6 +95,49 @@ impl IntoOptionU64 for () {
 impl MinValue for () {
     #[inline]
     fn min_value() -> Self {}
+}
+
+trait ScoreValue: Copy + Eq + Ord + Debug + MinValue {
+    fn from_u64(value: u64) -> Self;
+    fn into_u64(self) -> u64;
+}
+
+impl MinValue for u64 {
+    #[inline]
+    fn min_value() -> Self {
+        u64::MIN
+    }
+}
+
+impl ScoreValue for u64 {
+    #[inline]
+    fn from_u64(value: u64) -> Self {
+        value
+    }
+
+    #[inline]
+    fn into_u64(self) -> u64 {
+        self
+    }
+}
+
+impl MinValue for Reverse<u64> {
+    #[inline]
+    fn min_value() -> Self {
+        Reverse(u64::MAX)
+    }
+}
+
+impl ScoreValue for Reverse<u64> {
+    #[inline]
+    fn from_u64(value: u64) -> Self {
+        Reverse(value)
+    }
+
+    #[inline]
+    fn into_u64(self) -> u64 {
+        self.0
+    }
 }
 
 /// Generic hit struct for top k collector.
@@ -198,7 +242,37 @@ pub fn specialized_top_k_segment_collector(
 ) -> Box<dyn QuickwitSegmentTopKCollector> {
     // TODO: Add support for search_after to the specialized collector.
     // Eventually we may want to remove the generic collector to reduce complexity.
-    if search_after_option.is_some() || score_extractor.is_score() {
+    if search_after_option.is_some() {
+        return Box::new(GenericQuickwitSegmentTopKCollector::new(
+            split_id,
+            score_extractor,
+            leaf_max_hits,
+            segment_ord,
+            search_after_option,
+            order1,
+            order2,
+        ));
+    }
+
+    if score_extractor.is_score() {
+        let has_no_second_sort = matches!(
+            score_extractor.second,
+            None | Some(SortingFieldExtractorComponent::DocId)
+        );
+        if score_extractor.first.is_score() && has_no_second_sort {
+            return match order1 {
+                SortOrder::Desc => Box::new(ScoreSegmentTopKCollector::<u64, false>::new(
+                    split_id,
+                    leaf_max_hits,
+                    segment_ord,
+                )),
+                SortOrder::Asc => Box::new(ScoreSegmentTopKCollector::<Reverse<u64>, true>::new(
+                    split_id,
+                    leaf_max_hits,
+                    segment_ord,
+                )),
+            };
+        }
         return Box::new(GenericQuickwitSegmentTopKCollector::new(
             split_id,
             score_extractor,
@@ -607,6 +681,71 @@ impl<
     }
 }
 
+/// Specialized segment top-k collector for single-field `_score` sorting without `search_after`.
+///
+/// Uses `TopKComputer` (flat buffer with periodic `select_nth_unstable`) instead of
+/// `GenericQuickwitSegmentTopKCollector`'s `BinaryHeap`, avoiding per-document heap sift-downs
+/// when many documents share equal scores (e.g. constant-score queries or tied term frequencies
+/// without fieldnorms, where descending `doc_id` tie-breaking constantly replaces the heap root).
+///
+/// Hidden contract: only instantiated when `score_extractor.first` is `Score` (so
+/// `QuickwitCollector::requires_scoring()` returns `true` and Tantivy routes hits through
+/// `collect_top_k`, never `collect_top_k_block`).
+struct ScoreSegmentTopKCollector<V1: ScoreValue, const REVERSE_DOCID: bool> {
+    split_id: SplitId,
+    top_k_hits: TopKComputer<Hit<V1, (), REVERSE_DOCID>>,
+    segment_ord: u32,
+}
+
+impl<V1: ScoreValue, const REVERSE_DOCID: bool> ScoreSegmentTopKCollector<V1, REVERSE_DOCID> {
+    fn new(split_id: SplitId, leaf_max_hits: usize, segment_ord: u32) -> Self {
+        Self {
+            split_id,
+            top_k_hits: TopKComputer::new(leaf_max_hits),
+            segment_ord,
+        }
+    }
+}
+
+impl<V1: ScoreValue, const REVERSE_DOCID: bool> QuickwitSegmentTopKCollector
+    for ScoreSegmentTopKCollector<V1, REVERSE_DOCID>
+{
+    fn collect_top_k_block(&mut self, _docs: &[DocId]) {
+        panic!("Internal Error: ScoreSegmentTopKCollector does not support collect_top_k_block");
+    }
+
+    #[inline]
+    fn collect_top_k(&mut self, doc_id: DocId, score: Score) {
+        let hit = Hit {
+            doc_id,
+            value1: V1::from_u64((score as f64).to_u64()),
+            value2: (),
+        };
+        self.top_k_hits.push(hit);
+    }
+
+    fn get_top_k(&self) -> Vec<PartialHit> {
+        self.top_k_hits
+            .clone()
+            .into_sorted_vec()
+            .into_iter()
+            .map(|hit| {
+                SegmentPartialHit {
+                    sort_value: Some(hit.value1.into_u64()),
+                    sort_value2: None,
+                    doc_id: hit.doc_id,
+                }
+                .into_partial_hit(
+                    &self.split_id,
+                    self.segment_ord,
+                    &SortingFieldExtractorComponent::Score,
+                    &None,
+                )
+            })
+            .collect()
+    }
+}
+
 /// Quickwit collector working at the scale of the segment.
 pub(crate) struct GenericQuickwitSegmentTopKCollector {
     split_id: SplitId,
@@ -864,5 +1003,86 @@ impl SearchAfterSegment {
             compare_on_equal: !search_after.split_id.is_empty(),
             doc_id: search_after.doc_id,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_score_collector_matches_generic(
+        hits: &[(DocId, Score)],
+        leaf_max_hits: usize,
+        order1: SortOrder,
+        with_doc_id_tiebreak: bool,
+    ) {
+        let make_pair = || SortingFieldExtractorPair {
+            first: SortingFieldExtractorComponent::Score,
+            second: with_doc_id_tiebreak.then_some(SortingFieldExtractorComponent::DocId),
+        };
+        let split_id = SplitId::from("split-1");
+        let mut specialized = specialized_top_k_segment_collector(
+            split_id.clone(),
+            make_pair(),
+            leaf_max_hits,
+            3,
+            None,
+            order1,
+            SortOrder::Desc,
+        );
+        let mut generic = GenericQuickwitSegmentTopKCollector::new(
+            split_id,
+            make_pair(),
+            leaf_max_hits,
+            3,
+            None,
+            order1,
+            SortOrder::Desc,
+        );
+        for &(doc_id, score) in hits {
+            specialized.collect_top_k(doc_id, score);
+            generic.collect_top_k(doc_id, score);
+        }
+        assert_eq!(
+            specialized.get_top_k(),
+            generic.get_top_k(),
+            "mismatch for order1={order1:?}, leaf_max_hits={leaf_max_hits}, \
+             with_doc_id_tiebreak={with_doc_id_tiebreak}"
+        );
+    }
+
+    #[test]
+    fn test_score_segment_top_k_matches_generic() {
+        // Equal-score ascending doc IDs (triggers repeated TopKComputer truncations).
+        let constant_hits: Vec<(DocId, Score)> =
+            (0..1_500u32).map(|doc_id| (doc_id, 1.0)).collect();
+        // Mixed scores with ties, extremes, and signed zeros.
+        let mut mixed_hits: Vec<(DocId, Score)> = vec![
+            (0, f32::NEG_INFINITY),
+            (1, -0.0),
+            (2, 0.0),
+            (3, f32::INFINITY),
+            (4, -12.5),
+            (5, 0.0),
+        ];
+        for doc_id in 6..1_200u32 {
+            let bucket = (doc_id.wrapping_mul(2_654_435_761) >> 28) as f32;
+            mixed_hits.push((doc_id, bucket * 0.5));
+        }
+
+        for hits in [&[][..], &constant_hits[..3], &constant_hits, &mixed_hits] {
+            for order1 in [SortOrder::Desc, SortOrder::Asc] {
+                for leaf_max_hits in [0, 1, 5, 100] {
+                    for with_doc_id_tiebreak in [false, true] {
+                        assert_score_collector_matches_generic(
+                            hits,
+                            leaf_max_hits,
+                            order1,
+                            with_doc_id_tiebreak,
+                        );
+                    }
+                }
+            }
+        }
     }
 }
