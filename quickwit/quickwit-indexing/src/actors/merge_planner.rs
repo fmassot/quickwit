@@ -14,7 +14,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox, QueueCapacity};
@@ -23,6 +22,7 @@ use quickwit_proto::indexing::MergePipelineId;
 use quickwit_proto::types::{DocMappingUid, SplitId};
 use tantivy::Inventory;
 use time::OffsetDateTime;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use super::merge_scheduler_service::schedule_merge;

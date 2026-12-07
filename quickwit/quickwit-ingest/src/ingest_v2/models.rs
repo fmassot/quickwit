@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use quickwit_common::rate_limiter::RateLimiter;
 use quickwit_doc_mapper::DocMapper;
 use quickwit_proto::ingest::ShardState;
 use quickwit_proto::types::{IndexUid, Position, QueueId, ShardId, SourceId, queue_id};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::error;
 
 use crate::ingest_v2::rate_meter::RateMeter;

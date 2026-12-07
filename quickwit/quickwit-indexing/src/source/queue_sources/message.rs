@@ -15,7 +15,6 @@
 use core::fmt;
 use std::io::read_to_string;
 use std::str::FromStr;
-use std::time::Instant;
 
 use anyhow::Context;
 use quickwit_common::rate_limited_warn;
@@ -25,6 +24,7 @@ use quickwit_proto::types::Position;
 use quickwit_storage::{OwnedBytes, StorageResolver};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::time::Instant;
 use tracing::info;
 
 use super::visibility::VisibilityTaskHandle;

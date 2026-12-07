@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use quickwit_actors::{
@@ -35,6 +35,7 @@ use quickwit_proto::metastore::{MetastoreError, MetastoreServiceClient};
 use quickwit_proto::types::{IndexingPlanId, ShardId};
 use quickwit_storage::{Storage, StorageResolver};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tracing::{debug, error, info, instrument, warn};
 
 use super::{DocProcessor, IndexSerializer, Indexer, MergePlanner, Packager};

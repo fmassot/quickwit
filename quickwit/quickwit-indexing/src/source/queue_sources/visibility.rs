@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
@@ -21,6 +21,7 @@ use quickwit_actors::{
     Actor, ActorContext, ActorExitStatus, ActorHandle, ActorState, Handler, Mailbox,
 };
 use serde_json::{Value as JsonValue, json};
+use tokio::time::Instant;
 
 use super::Queue;
 use crate::source::SourceContext;
@@ -274,7 +275,7 @@ mod tests {
         );
         // assert that the background task performs extensions
         assert!(!handle.extension_failed());
-        tokio::time::sleep_until(initial_deadline.into()).await;
+        tokio::time::sleep_until(initial_deadline).await;
         let next_deadline = queue.next_visibility_deadline(&ack_id).unwrap();
         assert!(initial_deadline < next_deadline);
         assert!(!handle.extension_failed());
@@ -322,7 +323,7 @@ mod tests {
         );
         // assert that visibility is not extended after drop
         drop(handle);
-        tokio::time::sleep_until(initial_deadline.into()).await;
+        tokio::time::sleep_until(initial_deadline).await;
         // the message is either already expired or about to expire
         if let Some(next_deadline) = queue.next_visibility_deadline(&ack_id) {
             assert_eq!(next_deadline, initial_deadline);

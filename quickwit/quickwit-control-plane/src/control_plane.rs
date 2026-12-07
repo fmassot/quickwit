@@ -124,6 +124,9 @@ impl ControlPlane {
         watch::Receiver<bool>,
     ) {
         info!("starting control plane");
+        let control_plane_env = universe.runtime_env().derive("control_plane");
+        let scheduler_rng = control_plane_env.rng().derive("indexing_scheduler");
+        let controller_rng = control_plane_env.rng().derive("ingest_controller");
         let (readiness_tx, readiness_rx) = watch::channel(false);
         let (control_plane_mailbox, control_plane_handle) =
             universe.spawn_builder().supervise_fn(move || {
@@ -131,13 +134,18 @@ impl ControlPlane {
                 let shard_throughput_limit_mib: f32 = cluster_config.shard_throughput_limit.as_u64()
                     as f32
                     / shared_consts::MIB as f32;
-                let indexing_scheduler =
-                    IndexingScheduler::new(cluster_id, self_node_id.clone(), indexer_pool.clone());
-                let ingest_controller = IngestController::new(
+                let indexing_scheduler = IndexingScheduler::new_with_rng(
+                    cluster_id,
+                    self_node_id.clone(),
+                    indexer_pool.clone(),
+                    scheduler_rng.clone(),
+                );
+                let ingest_controller = IngestController::new_with_rng(
                     metastore.clone(),
                     ingester_pool.clone(),
                     shard_throughput_limit_mib,
                     cluster_config.shard_scale_up_factor,
+                    controller_rng.clone(),
                 );
 
                 let readiness_tx = readiness_tx.clone();

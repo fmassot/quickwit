@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -26,6 +26,7 @@ use futures::stream::FuturesUnordered;
 use itertools::{Itertools as _, MinMaxResult};
 use quickwit_actors::Mailbox;
 use quickwit_common::pretty::PrettySample;
+use quickwit_common::rand::RngProvider;
 use quickwit_common::{Progress, rate_limited_warn};
 use quickwit_ingest::{IngesterPool, LocalShardsUpdate};
 use quickwit_proto::control_plane::{
@@ -46,10 +47,9 @@ use quickwit_proto::metastore::{
     OpenShardsRequest, OpenShardsResponse, serde_utils,
 };
 use quickwit_proto::types::{AvailabilityZone, IndexUid, NodeId, Position, ShardId, SourceUid};
+use rand::Rng;
 use rand::prelude::IndexedRandom;
-use rand::rngs::ThreadRng;
 use rand::seq::SliceRandom;
-use rand::{Rng, rng};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{Level, debug, enabled, error, info, instrument, warn};
@@ -118,7 +118,7 @@ struct EligibleIngester {
 fn pick_least_loaded<'a>(
     eligible_ingesters: &'a [EligibleIngester],
     requested_zone: Option<&AvailabilityZone>,
-    rng: &mut ThreadRng,
+    rng: &mut impl Rng,
 ) -> &'a EligibleIngester {
     assert!(!eligible_ingesters.is_empty());
     let mut min_load = usize::MAX;
@@ -171,7 +171,7 @@ fn eligible_ingesters(
                 .or_default() += 1;
         }
     }
-    ingester_pool
+    let mut eligible: Vec<EligibleIngester> = ingester_pool
         .keys_values()
         .into_iter()
         .filter(|(id, ingester)| ingester.status.is_ready() && !unavailable_ingesters.contains(id))
@@ -190,27 +190,33 @@ fn eligible_ingesters(
                 .clone()
                 .filter(|_| zonal_placement_enabled),
         })
-        .collect()
+        .collect();
+    // Sort by node_id so tie-breaking with a seeded RNG is deterministic across runs.
+    eligible.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+    eligible
 }
 
 fn allocate_shards(
     eligible_ingesters: &[EligibleIngester],
     requested_zone: Option<AvailabilityZone>,
     num_shards: usize,
+    rng: &RngProvider,
 ) -> Vec<NodeId> {
-    let mut rng = rng();
-    let mut ingester_ids = Vec::with_capacity(num_shards);
-    for _ in 0..num_shards {
-        let picked = pick_least_loaded(eligible_ingesters, requested_zone.as_ref(), &mut rng);
-        picked.num_open_shards.fetch_add(1, Ordering::Relaxed);
-        ingester_ids.push(picked.node_id.clone());
-    }
-    ingester_ids
+    rng.with_rng(|rng| {
+        let mut ingester_ids = Vec::with_capacity(num_shards);
+        for _ in 0..num_shards {
+            let picked = pick_least_loaded(eligible_ingesters, requested_zone.as_ref(), rng);
+            picked.num_open_shards.fetch_add(1, Ordering::Relaxed);
+            ingester_ids.push(picked.node_id.clone());
+        }
+        ingester_ids
+    })
 }
 
 fn distribute_shards_across_zones(
     num_to_open: usize,
     zones: &HashSet<AvailabilityZone>,
+    rng: &RngProvider,
 ) -> HashMap<Option<AvailabilityZone>, usize> {
     if num_to_open == 0 {
         return HashMap::new();
@@ -219,7 +225,8 @@ fn distribute_shards_across_zones(
         return HashMap::from([(None, num_to_open)]);
     }
     let mut shuffled: Vec<&AvailabilityZone> = zones.iter().collect();
-    shuffled.shuffle(&mut rng());
+    shuffled.sort();
+    rng.with_rng(|rng| shuffled.shuffle(rng));
     shuffled
         .iter()
         .cycle()
@@ -232,16 +239,20 @@ fn distribute_shards_across_zones(
 fn balance_shards_to_open_across_zones(
     source_shard_counts: SourceShardCount,
     eligible_ingesters: &[EligibleIngester],
+    rng: &RngProvider,
 ) -> HashMap<Option<AvailabilityZone>, SourceShardCount> {
     let zones: HashSet<AvailabilityZone> = eligible_ingesters
         .iter()
         .filter_map(|ingester| ingester.zone.clone())
         .collect();
+    let mut sorted_source_counts: Vec<(SourceUid, usize)> =
+        source_shard_counts.into_iter().collect();
+    sorted_source_counts.sort_by(|left, right| left.0.cmp(&right.0));
     let mut num_shards_by_source_by_zone: HashMap<Option<AvailabilityZone>, SourceShardCount> =
         HashMap::new();
-    for (source_uid, num_shards) in source_shard_counts {
+    for (source_uid, num_shards) in sorted_source_counts {
         // Number of shards to open for this source in each zone.
-        for (zone, count) in distribute_shards_across_zones(num_shards, &zones) {
+        for (zone, count) in distribute_shards_across_zones(num_shards, &zones, rng) {
             num_shards_by_source_by_zone
                 .entry(zone)
                 .or_default()
@@ -305,6 +316,7 @@ pub struct IngestController {
     // This semaphore ensures that only one rebalance operation is performed at a time.
     rebalance_semaphore: Arc<Semaphore>,
     scaling_arbiter: ScalingArbiter,
+    rng: RngProvider,
 }
 
 impl fmt::Debug for IngestController {
@@ -397,6 +409,22 @@ impl IngestController {
         max_shard_ingestion_throughput_mib_per_sec: f32,
         shard_scale_up_factor: f32,
     ) -> Self {
+        Self::new_with_rng(
+            metastore,
+            ingester_pool,
+            max_shard_ingestion_throughput_mib_per_sec,
+            shard_scale_up_factor,
+            RngProvider::os(),
+        )
+    }
+
+    pub fn new_with_rng(
+        metastore: MetastoreServiceClient,
+        ingester_pool: IngesterPool,
+        max_shard_ingestion_throughput_mib_per_sec: f32,
+        shard_scale_up_factor: f32,
+        rng: RngProvider,
+    ) -> Self {
         IngestController {
             metastore,
             ingester_pool,
@@ -406,6 +434,7 @@ impl IngestController {
                 max_shard_ingestion_throughput_mib_per_sec,
                 shard_scale_up_factor,
             ),
+            rng,
         }
     }
 
@@ -902,9 +931,11 @@ impl IngestController {
             return Ok(HashMap::new());
         }
         let num_shards_to_open_by_source_by_zone = match placement {
-            ShardPlacement::Balanced(num_shards_by_source) => {
-                balance_shards_to_open_across_zones(num_shards_by_source, &eligible_ingesters)
-            }
+            ShardPlacement::Balanced(num_shards_by_source) => balance_shards_to_open_across_zones(
+                num_shards_by_source,
+                &eligible_ingesters,
+                &self.rng,
+            ),
             ShardPlacement::Zoned(num_shards_by_source_by_zone) => num_shards_by_source_by_zone,
         };
         self.open_shards(
@@ -978,7 +1009,12 @@ impl IngestController {
         // By now, we've asserted that there's at least one eligible ingester. We have to have
         // something to open a shard on.
         assert!(!eligible_ingesters.is_empty());
-        let ingester_ids = allocate_shards(eligible_ingesters, requested_zone, num_shards_to_open);
+        let ingester_ids = allocate_shards(
+            eligible_ingesters,
+            requested_zone,
+            num_shards_to_open,
+            &self.rng,
+        );
 
         let source_uids_with_multiplicity = num_shards_to_open_by_source
             .iter()
@@ -1099,7 +1135,9 @@ impl IngestController {
             source_id=%source_uid.source_id,
             "scaling down number of shards to {new_num_open_shards}"
         );
-        let Some((ingester_id, shard_id)) = find_scale_down_candidate(&source_uid, model) else {
+        let Some((ingester_id, shard_id)) =
+            find_scale_down_candidate(&source_uid, model, &self.rng)
+        else {
             model.release_scaling_permits(&source_uid, ScalingMode::Down);
             return Ok(());
         };
@@ -1410,7 +1448,7 @@ impl IngestController {
     /// The closing operation can only be done by the ingester of that shard.
     /// For these reason, we exclude these shards from the rebalance process.
     fn compute_shards_to_rebalance(&self, model: &ControlPlaneModel) -> Vec<Shard> {
-        let mut shards_by_ready_ingester_id: HashMap<NodeId, Vec<&Shard>> = HashMap::new();
+        let mut shards_by_ready_ingester_id: BTreeMap<NodeId, Vec<&Shard>> = BTreeMap::new();
         let mut retiring_ingesters: HashSet<NodeId> = HashSet::new();
 
         for (ingester_id, ingester) in self.ingester_pool.keys_values() {
@@ -1441,14 +1479,22 @@ impl IngestController {
         let num_retiring_shards = shards_to_rebalance.len();
         let num_ready_ingesters = shards_by_ready_ingester_id.len();
 
-        let mut rng = rng();
-        let mut shuffled_open_shards_by_ingester: Vec<Vec<&Shard>> = shards_by_ready_ingester_id
-            .into_values()
-            .map(|mut shards| {
-                shards.shuffle(&mut rng);
-                shards
-            })
-            .collect();
+        let mut shuffled_open_shards_by_ingester: Vec<Vec<&Shard>> = self.rng.with_rng(|rng| {
+            shards_by_ready_ingester_id
+                .into_values()
+                .map(|mut shards| {
+                    shards.sort_by(|left, right| {
+                        (left.index_uid(), &left.source_id, left.shard_id()).cmp(&(
+                            right.index_uid(),
+                            &right.source_id,
+                            right.shard_id(),
+                        ))
+                    });
+                    shards.shuffle(rng);
+                    shards
+                })
+                .collect()
+        });
 
         // This is more of a loop-loop, but since we know it should exit before
         // `num_ready_shards`, we defensively use a for-loop.
@@ -1577,9 +1623,9 @@ pub(crate) struct RebalanceShardsCallback {
 fn find_scale_down_candidate(
     source_uid: &SourceUid,
     model: &ControlPlaneModel,
+    rng: &RngProvider,
 ) -> Option<(NodeId, ShardId)> {
-    let mut shard_entries_by_ingester_id: HashMap<NodeId, Vec<&ShardEntry>> = HashMap::new();
-    let mut rng = rng();
+    let mut shard_entries_by_ingester_id: BTreeMap<NodeId, Vec<&ShardEntry>> = BTreeMap::new();
 
     for shard in model.get_shards_for_source(source_uid)?.values() {
         if shard.is_open() {
@@ -1589,17 +1635,19 @@ fn find_scale_down_candidate(
                 .push(shard);
         }
     }
-    shard_entries_by_ingester_id
-        .into_iter()
-        // We use a random number to break ties... The HashMap is randomly seeded so this is
-        // should not make much difference, but we might want to be as explicit as possible.
-        .max_by_key(|(_ingester_id, shard_entries)| (shard_entries.len(), rng.next_u32()))
-        .map(|(ingester_id, shard_entries)| {
-            (
-                ingester_id,
-                shard_entries.choose(&mut rng).unwrap().shard_id().clone(),
-            )
-        })
+    rng.with_rng(|rng| {
+        shard_entries_by_ingester_id
+            .into_iter()
+            // Break ties randomly using the injected RNG (deterministic under DST).
+            .max_by_key(|(_ingester_id, shard_entries)| (shard_entries.len(), rng.next_u32()))
+            .map(|(ingester_id, mut shard_entries)| {
+                shard_entries.sort_by(|left, right| left.shard_id().cmp(right.shard_id()));
+                (
+                    ingester_id,
+                    shard_entries.choose(rng).unwrap().shard_id().clone(),
+                )
+            })
+    })
 }
 
 #[cfg(test)]
@@ -2280,8 +2328,9 @@ mod tests {
         assert_eq!(initial_loads.get("test-ingester-1"), Some(&2));
         assert_eq!(initial_loads.get("test-ingester-3"), Some(&0));
 
-        assert!(allocate_shards(&eligible_ingesters, None, 0).is_empty());
-        let ingester_ids = allocate_shards(&eligible_ingesters, None, 4);
+        let rng = RngProvider::os();
+        assert!(allocate_shards(&eligible_ingesters, None, 0, &rng).is_empty());
+        let ingester_ids = allocate_shards(&eligible_ingesters, None, 4, &rng);
 
         // Ingester 2 is unavailable. Ingester 1 already has 2 open shards, ingester 3 has none, so
         // shards are allocated to balance the load between ingester 1 and ingester 3: ingester 3
@@ -3662,7 +3711,8 @@ mod tests {
         };
         let mut model = ControlPlaneModel::default();
 
-        assert!(find_scale_down_candidate(&source_uid, &model).is_none());
+        let rng = RngProvider::os();
+        assert!(find_scale_down_candidate(&source_uid, &model, &rng).is_none());
 
         let shards = vec![
             Shard {
@@ -3757,7 +3807,8 @@ mod tests {
         ]);
         model.update_shards(&source_uid, &shard_infos);
 
-        let (ingester_id, _shard_id) = find_scale_down_candidate(&source_uid, &model).unwrap();
+        let (ingester_id, _shard_id) =
+            find_scale_down_candidate(&source_uid, &model, &rng).unwrap();
         // We pick ingester 1 has it has more open shard
         assert_eq!(ingester_id, "test-ingester-1");
     }
@@ -4414,7 +4465,8 @@ mod tests {
         if initial_num_shards.is_empty() {
             return;
         }
-        let ingester_ids = allocate_shards(&eligible_ingesters, None, num_shards);
+        let ingester_ids =
+            allocate_shards(&eligible_ingesters, None, num_shards, &RngProvider::os());
         assert_eq!(ingester_ids.len(), num_shards);
         let mut current_num_shards_by_ingester_id: HashMap<NodeId, usize> = initial_num_shards
             .iter()
@@ -4501,10 +4553,11 @@ mod tests {
 
     #[test]
     fn test_balance_shards_across_three_distinct_zones() {
+        let rng = RngProvider::os();
         let no_zones = HashSet::new();
-        assert!(distribute_shards_across_zones(0, &no_zones).is_empty());
+        assert!(distribute_shards_across_zones(0, &no_zones, &rng).is_empty());
         assert_eq!(
-            distribute_shards_across_zones(5, &no_zones),
+            distribute_shards_across_zones(5, &no_zones, &rng),
             HashMap::from([(None, 5)])
         );
 
@@ -4514,7 +4567,7 @@ mod tests {
             AvailabilityZone::from("az-c"),
         ]);
         for (num_shards, expected_num_zones) in [(2, 2), (3, 3), (8, 3)] {
-            let distribution = distribute_shards_across_zones(num_shards, &zones);
+            let distribution = distribute_shards_across_zones(num_shards, &zones, &rng);
             assert_eq!(distribution.len(), expected_num_zones);
             assert_eq!(distribution.values().sum::<usize>(), num_shards);
             let min_count = distribution.values().min().unwrap();
@@ -4536,6 +4589,7 @@ mod tests {
         let balanced = balance_shards_to_open_across_zones(
             HashMap::from([(source_uid.clone(), 6)]),
             &eligible_ingesters,
+            &rng,
         );
         assert_eq!(balanced.len(), 3);
         assert!(balanced.values().all(|counts| counts[&source_uid] == 2));
@@ -4770,5 +4824,34 @@ mod tests {
         test_compute_shards_to_rebalance_aux(&[1, 1], &[], &[3]);
         test_compute_shards_to_rebalance_aux(&[0, 0, 0], &[], &[5]);
         test_compute_shards_to_rebalance_aux(&[2], &[], &[1, 2]);
+    }
+
+    #[test]
+    fn test_allocate_and_zone_balance_are_deterministic_for_seed() {
+        let source_uid = SourceUid {
+            index_uid: IndexUid::for_test("index", 0),
+            source_id: "source".to_string(),
+        };
+        let run_once = |seed: u64| {
+            let rng = RngProvider::seeded(seed);
+            let eligible = vec![
+                eligible_ingester("ingester-a", Some("az-a"), 0),
+                eligible_ingester("ingester-b", Some("az-b"), 0),
+                eligible_ingester("ingester-c", Some("az-c"), 0),
+                eligible_ingester("ingester-d", Some("az-a"), 0),
+            ];
+            let allocated = allocate_shards(&eligible, None, 10, &rng);
+            let balanced = balance_shards_to_open_across_zones(
+                HashMap::from([(source_uid.clone(), 5)]),
+                &eligible,
+                &rng,
+            );
+            (allocated, balanced)
+        };
+
+        let (allocated_a, balanced_a) = run_once(1234);
+        let (allocated_b, balanced_b) = run_once(1234);
+        assert_eq!(allocated_a, allocated_b);
+        assert_eq!(balanced_a, balanced_b);
     }
 }

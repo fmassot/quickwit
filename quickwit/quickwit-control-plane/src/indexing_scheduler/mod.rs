@@ -19,11 +19,12 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fnv::{FnvHashMap, FnvHashSet};
 use itertools::Itertools;
 use quickwit_common::pretty::PrettySample;
+use quickwit_common::rand::RngProvider;
 use quickwit_config::{
     FileSourceParams, SourceParams, disable_ingest_v1, indexing_pipeline_params_fingerprint,
 };
@@ -38,13 +39,14 @@ use scheduling::{
     compute_max_num_shards_per_pipeline, is_shard_in_same_zone,
 };
 use serde::Serialize;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use ulid::Ulid;
 
 use crate::indexing_plan::PhysicalIndexingPlan;
 use crate::indexing_scheduler::change_tracker::{NotifyChangeOnDrop, RebuildNotifier};
 use crate::indexing_scheduler::scheduling::{
-    build_physical_indexing_plan, is_plan_eligible_for_optimization,
+    build_physical_indexing_plan_with_rng, is_plan_eligible_for_optimization,
 };
 use crate::metrics::{
     APPLY_PLAN_TOTAL, INDEXING_PLAN_DENSITY, SCHEDULE_TOTAL, ShardLocalityMetrics,
@@ -126,6 +128,7 @@ pub struct IndexingScheduler {
     self_node_id: NodeId,
     indexer_pool: IndexerPool,
     state: IndexingSchedulerState,
+    rng: RngProvider,
     pub(crate) next_rebuild_tracker: RebuildNotifier,
 }
 
@@ -375,11 +378,21 @@ fn is_locality_aware(indexers: &IndexerPool) -> bool {
 
 impl IndexingScheduler {
     pub fn new(cluster_id: String, self_node_id: NodeId, indexer_pool: IndexerPool) -> Self {
+        Self::new_with_rng(cluster_id, self_node_id, indexer_pool, RngProvider::os())
+    }
+
+    pub fn new_with_rng(
+        cluster_id: String,
+        self_node_id: NodeId,
+        indexer_pool: IndexerPool,
+        rng: RngProvider,
+    ) -> Self {
         IndexingScheduler {
             cluster_id,
             self_node_id,
             indexer_pool,
             state: IndexingSchedulerState::default(),
+            rng,
             next_rebuild_tracker: RebuildNotifier::default(),
         }
     }
@@ -467,13 +480,14 @@ impl IndexingScheduler {
         shard_locations: &ShardLocations,
         can_optimize_plan: bool,
     ) -> PhysicalIndexingPlan {
-        build_physical_indexing_plan(
+        build_physical_indexing_plan_with_rng(
             sources,
             indexer_infos,
             locality_aware,
             self.state.last_applied_physical_plan.as_ref(),
             shard_locations,
             can_optimize_plan,
+            &self.rng,
         )
     }
 
