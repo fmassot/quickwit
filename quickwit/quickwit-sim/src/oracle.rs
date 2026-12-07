@@ -70,6 +70,85 @@ impl GroundTruthModel {
             }
         }
     }
+
+    /// Checks safety invariants that must hold even while faults are active or commits are in
+    /// flight: no duplicate `doc_id`s and no phantom (never-sent or deleted) `doc_id`s.
+    pub fn verify_online_doc_ids(
+        &self,
+        seed: SimSeed,
+        step: u64,
+        observed_doc_ids: &[u64],
+        stats: &mut AssertionStats,
+    ) -> Result<(), InvariantViolation> {
+        let mut seen = BTreeSet::new();
+        let mut duplicates = Vec::new();
+        let mut phantoms = Vec::new();
+        for &doc_id in observed_doc_ids {
+            if !seen.insert(doc_id) {
+                duplicates.push(doc_id);
+            }
+            let is_known = self.committed_docs.contains_key(&doc_id)
+                || self.uncertain_docs.contains_key(&doc_id);
+            if !is_known || self.deleted_doc_ids.contains(&doc_id) {
+                phantoms.push(doc_id);
+            }
+        }
+        if !duplicates.is_empty() {
+            return Err(InvariantViolation {
+                seed,
+                step,
+                invariant_name: "no_duplicate_docs".to_string(),
+                details: format!("observed duplicate doc_ids: {duplicates:?}"),
+            });
+        }
+        if !phantoms.is_empty() {
+            return Err(InvariantViolation {
+                seed,
+                step,
+                invariant_name: "no_phantom_docs".to_string(),
+                details: format!("observed unknown or deleted doc_ids: {phantoms:?}"),
+            });
+        }
+        stats.record_always("no_duplicate_docs");
+        stats.record_always("no_phantom_docs");
+        Ok(())
+    }
+
+    /// Checks both online safety invariants and the durability invariant: every acknowledged
+    /// (non-deleted) `doc_id` in `committed_docs` is present in `observed_doc_ids`.
+    pub fn verify_quiescent_doc_ids(
+        &self,
+        seed: SimSeed,
+        step: u64,
+        observed_doc_ids: &[u64],
+        stats: &mut AssertionStats,
+    ) -> Result<(), InvariantViolation> {
+        self.verify_online_doc_ids(seed, step, observed_doc_ids, stats)?;
+        let observed_set: BTreeSet<u64> = observed_doc_ids.iter().copied().collect();
+        let missing: Vec<u64> = self
+            .committed_docs
+            .keys()
+            .copied()
+            .filter(|doc_id| !self.deleted_doc_ids.contains(doc_id))
+            .filter(|doc_id| !observed_set.contains(doc_id))
+            .collect();
+        if !missing.is_empty() {
+            return Err(InvariantViolation {
+                seed,
+                step,
+                invariant_name: "no_lost_committed_docs".to_string(),
+                details: format!(
+                    "missing {} committed doc_ids: {missing:?} (observed_count={}, \
+                     committed_count={})",
+                    missing.len(),
+                    observed_doc_ids.len(),
+                    self.committed_docs.len()
+                ),
+            });
+        }
+        stats.record_always("no_lost_committed_docs");
+        Ok(())
+    }
 }
 
 /// Failure report produced when an invariant check detects a bug.
@@ -128,5 +207,56 @@ impl AssertionStats {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn tracked(doc_id: u64) -> TrackedDoc {
+        TrackedDoc {
+            doc_id,
+            index_id: "idx".to_string(),
+            timestamp_secs: 1_767_225_600 + doc_id as i64,
+            payload: json!({ "doc_id": doc_id }),
+        }
+    }
+
+    #[test]
+    fn test_verify_doc_ids_detects_duplicates_phantoms_and_loss() {
+        let seed = SimSeed(7);
+        let mut model = GroundTruthModel::default();
+        model.record_committed([tracked(1), tracked(2)]);
+        model.record_uncertain([tracked(3)]);
+        let mut stats = AssertionStats::default();
+
+        // Valid: all committed docs plus optional uncertain doc.
+        model
+            .verify_quiescent_doc_ids(seed, 1, &[1, 2, 3], &mut stats)
+            .unwrap();
+        assert_eq!(stats.always_passed.get("no_duplicate_docs"), Some(&1));
+        assert_eq!(stats.always_passed.get("no_phantom_docs"), Some(&1));
+        assert_eq!(stats.always_passed.get("no_lost_committed_docs"), Some(&1));
+
+        // Duplicate detection.
+        let dup_err = model
+            .verify_online_doc_ids(seed, 2, &[1, 1, 2], &mut stats)
+            .unwrap_err();
+        assert_eq!(dup_err.invariant_name, "no_duplicate_docs");
+
+        // Phantom detection (never sent).
+        let phantom_err = model
+            .verify_online_doc_ids(seed, 3, &[1, 2, 99], &mut stats)
+            .unwrap_err();
+        assert_eq!(phantom_err.invariant_name, "no_phantom_docs");
+
+        // Missing committed doc detection.
+        let loss_err = model
+            .verify_quiescent_doc_ids(seed, 4, &[1], &mut stats)
+            .unwrap_err();
+        assert_eq!(loss_err.invariant_name, "no_lost_committed_docs");
     }
 }
