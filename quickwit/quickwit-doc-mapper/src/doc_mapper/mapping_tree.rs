@@ -77,7 +77,7 @@ impl Iterator for MapOrArrayIter {
 
 /// Iterate over all primitive values inside the provided JsonValue, ignoring Nulls, and opening
 /// arrays and objects.
-pub(crate) struct JsonValueIterator {
+struct JsonValueIterator {
     currently_itered: Vec<MapOrArrayIter>,
 }
 
@@ -118,33 +118,23 @@ impl Iterator for JsonValueIterator {
     }
 }
 
-enum OneOrIter<T, I: Iterator<Item = T>> {
-    One(Option<T>),
-    Iter(I),
-}
-
-impl<T, I: Iterator<Item = T>> OneOrIter<T, I> {
-    pub fn one(item: T) -> Self {
-        OneOrIter::One(Some(item))
-    }
-}
-
-impl<T, I: Iterator<Item = T>> Iterator for OneOrIter<T, I> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<T> {
-        match self {
-            OneOrIter::Iter(iter) => iter.next(),
-            OneOrIter::One(item) => std::mem::take(item),
+/// Flatten the original JSON, not the mapped object: Tantivy may interpret RFC 3339
+/// strings as dates, but concatenate fields need the text for prefix queries.
+pub(super) fn add_json_to_concatenate_fields(
+    json: JsonValue,
+    fields: &[Field],
+    document: &mut Document,
+) {
+    for primitive in
+        JsonValueIterator::new(json).filter_map(map_primitive_json_to_concatenate_value)
+    {
+        for field in fields {
+            document.add_field_value(*field, &primitive);
         }
     }
 }
 
-/// Similar to the native `From<JsonValue> for TantivyValue` implementation, with a
-/// subtle difference: no automatic parsing to DateTime is performed when the string
-/// is a valid RFC3339 date. This enables some level of range querying through prefix
-/// queries despite concatenate fields not supporting fast fields.
-pub(crate) fn map_primitive_json_to_concatenate_value(value: JsonValue) -> Option<TantivyValue> {
+fn map_primitive_json_to_concatenate_value(value: JsonValue) -> Option<TantivyValue> {
     match value {
         JsonValue::Array(_) | JsonValue::Object(_) | JsonValue::Null => None,
         JsonValue::String(text) => Some(TantivyValue::Str(text)),
@@ -171,15 +161,9 @@ impl LeafType {
                     Err(format!("expected string, got `{json_val}`"))
                 }
             }
-            LeafType::I64(numeric_options) => {
-                i64::validate_json(json_val, numeric_options.coerce).map(|_| ())
-            }
-            LeafType::U64(numeric_options) => {
-                u64::validate_json(json_val, numeric_options.coerce).map(|_| ())
-            }
-            LeafType::F64(numeric_options) => {
-                f64::validate_json(json_val, numeric_options.coerce).map(|_| ())
-            }
+            LeafType::I64(numeric_options) => i64::validate_json(json_val, numeric_options.coerce),
+            LeafType::U64(numeric_options) => u64::validate_json(json_val, numeric_options.coerce),
+            LeafType::F64(numeric_options) => f64::validate_json(json_val, numeric_options.coerce),
             LeafType::Bool(_) => {
                 if json_val.is_bool() {
                     Ok(())
@@ -195,9 +179,7 @@ impl LeafType {
                     .map_err(|err| format!("failed to parse IP address `{ip_address}`: {err}"))?;
                 Ok(())
             }
-            LeafType::DateTime(date_time_options) => {
-                date_time_options.validate_json(json_val).map(|_| ())
-            }
+            LeafType::DateTime(date_time_options) => date_time_options.validate_json(json_val),
             LeafType::Bytes(binary_options) => {
                 if let Some(byte_str) = json_val.as_str() {
                     binary_options.input_format.parse_str(byte_str)?;
@@ -269,68 +251,9 @@ impl LeafType {
         }
     }
 
-    fn concatenate_values_from_json(
-        &self,
-        json_val: JsonValue,
-    ) -> Result<impl Iterator<Item = TantivyValue>, String> {
-        match self {
-            LeafType::Text(_) => {
-                if let JsonValue::String(text) = json_val {
-                    Ok(OneOrIter::one(TantivyValue::Str(text)))
-                } else {
-                    Err(format!("expected string, got `{json_val}`"))
-                }
-            }
-            LeafType::I64(numeric_options) => {
-                let val = i64::from_json_to_self(&json_val, numeric_options.coerce)?;
-                Ok(OneOrIter::one((val).into()))
-            }
-            LeafType::U64(numeric_options) => {
-                let val = u64::from_json_to_self(&json_val, numeric_options.coerce)?;
-                Ok(OneOrIter::one((val).into()))
-            }
-            LeafType::F64(numeric_options) => {
-                let val = f64::from_json_to_self(&json_val, numeric_options.coerce)?;
-                Ok(OneOrIter::one((val).into()))
-            }
-            LeafType::Bool(_) => {
-                if let JsonValue::Bool(val) = json_val {
-                    Ok(OneOrIter::one((val).into()))
-                } else {
-                    Err(format!("expected boolean, got `{json_val}`"))
-                }
-            }
-            LeafType::IpAddr(_) => Err("unsupported concat type: IpAddr".to_string()),
-            LeafType::DateTime(_date_time_options) => {
-                Err("unsupported concat type: DateTime".to_string())
-            }
-            LeafType::Bytes(_binary_options) => Err("unsupported concat type: Bytes".to_string()),
-            LeafType::Json(_) => {
-                if let JsonValue::Object(json_obj) = json_val {
-                    Ok(OneOrIter::Iter(
-                        json_obj
-                            .into_iter()
-                            .flat_map(|(_key, val)| JsonValueIterator::new(val))
-                            .flat_map(map_primitive_json_to_concatenate_value),
-                    ))
-                } else {
-                    Err(format!("expected object, got `{json_val}`"))
-                }
-            }
-            LeafType::TieBreaker => Err("unsupported concat type: TieBreaker".to_string()),
-        }
-    }
-
     fn supported_for_concat(&self) -> bool {
         use LeafType::*;
         matches!(self, Text(_) | U64(_) | I64(_) | F64(_) | Bool(_) | Json(_))
-        /*
-            // Since concat is a JSON field, anything that JSON supports can be supported
-            DateTime(_), // Could be supported if the date is converted to Rfc3339
-            IpAddr(_),
-            // won't be supported
-            Bytes(_),
-        */
     }
 }
 
@@ -357,30 +280,20 @@ impl MappingLeaf {
                 path.join("."),
             );
         }
-        if json_value.is_null() {
-            // We just ignore `null`.
-            return Ok(());
-        }
-        if let BorrowedJsonValue::Array(els) = json_value {
-            if self.cardinality == Cardinality::SingleValued {
+        let values = match json_value {
+            BorrowedJsonValue::Array(_) if self.cardinality == Cardinality::SingleValued => {
                 return Err(DocParsingError::MultiValuesNotSupported(path.join(".")));
             }
-            for el_json_val in els {
-                if el_json_val.is_null() {
-                    // We just ignore `null`.
-                    continue;
-                }
+            BorrowedJsonValue::Array(values) => values.as_slice(),
+            value => std::slice::from_ref(value),
+        };
+        for value in values {
+            if !value.is_null() {
                 self.typ
-                    .validate_from_json(el_json_val)
-                    .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
+                    .validate_from_json(value)
+                    .map_err(|message| DocParsingError::ValueError(path.join("."), message))?;
             }
-            return Ok(());
         }
-
-        self.typ
-            .validate_from_json(json_value)
-            .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-
         Ok(())
     }
 
@@ -398,54 +311,35 @@ impl MappingLeaf {
                 path.join("."),
             );
         }
-        if json_val.is_null() {
-            // We just ignore `null`.
-            return Ok(());
-        }
-        if let JsonValue::Array(els) = json_val {
-            if self.cardinality == Cardinality::SingleValued {
+        match json_val {
+            JsonValue::Array(_) if self.cardinality == Cardinality::SingleValued => {
                 return Err(DocParsingError::MultiValuesNotSupported(path.join(".")));
             }
-            for el_json_val in els {
-                if el_json_val.is_null() {
-                    // We just ignore `null`.
-                    continue;
-                }
-                if !self.concatenate.is_empty() {
-                    let concat_values = self
-                        .typ
-                        .concatenate_values_from_json(el_json_val.clone())
-                        .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-                    for concat_value in concat_values {
-                        for field in &self.concatenate {
-                            document.add_field_value(*field, &concat_value);
-                        }
-                    }
-                }
-                let value = self
-                    .typ
-                    .value_from_json(el_json_val)
-                    .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-                document.add_field_value(self.field, &value);
-            }
+            JsonValue::Array(values) => values
+                .into_iter()
+                .try_for_each(|value| self.add_value(value, document)),
+            value => self.add_value(value, document),
+        }
+        .map_err(|message| DocParsingError::ValueError(path.join("."), message))
+    }
+
+    /// Map a scalar or one element of a multi-valued field. Nested arrays are not flattened.
+    fn add_value(&self, json: JsonValue, document: &mut Document) -> Result<(), String> {
+        if json.is_null() {
             return Ok(());
         }
-
-        if !self.concatenate.is_empty() {
-            let concat_values = self
-                .typ
-                .concatenate_values_from_json(json_val.clone())
-                .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-            for concat_value in concat_values {
-                for field in &self.concatenate {
-                    document.add_field_value(*field, &concat_value);
-                }
+        let value = if !self.concatenate.is_empty() && matches!(self.typ, LeafType::Json(_)) {
+            let value = self.typ.value_from_json(json.clone())?;
+            add_json_to_concatenate_fields(json, &self.concatenate, document);
+            value
+        } else {
+            let value = self.typ.value_from_json(json)?;
+            // All scalar types allowed by `supported_for_concat` reuse the mapped value.
+            for field in &self.concatenate {
+                document.add_field_value(*field, &value);
             }
-        }
-        let value = self
-            .typ
-            .value_from_json(json_val)
-            .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
+            value
+        };
         document.add_field_value(self.field, &value);
         Ok(())
     }
@@ -668,89 +562,56 @@ fn check_supplied_tie_breaker_value(
     Ok(())
 }
 
-pub(crate) trait NumVal: Sized + FromStr + ToString + Into<TantivyValue> {
+trait NumVal: FromStr + Into<TantivyValue> {
     fn from_json_number(num: &serde_json::Number) -> Option<Self>;
 
-    fn validate_json(json_val: &BorrowedJsonValue, coerce: bool) -> Result<(), String> {
-        match json_val {
-            BorrowedJsonValue::Number(num_val) => {
-                let num_val = serde_json::Number::from(*num_val);
-                Self::from_json_number(&num_val).ok_or_else(|| {
-                    format!(
-                        "expected {}, got inconvertible JSON number `{}`",
-                        type_name::<Self>(),
-                        num_val
-                    )
-                })?;
-                Ok(())
-            }
-            BorrowedJsonValue::Str(str_val) => {
-                if coerce {
-                    str_val.parse::<Self>().map_err(|_| {
-                        format!(
-                            "failed to coerce JSON string `\"{str_val}\"` to {}",
-                            type_name::<Self>()
-                        )
-                    })?;
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "expected JSON number, got string `\"{str_val}\"`. enable coercion to {} \
-                         with the `coerce` parameter in the field mapping",
-                        type_name::<Self>()
-                    ))
-                }
-            }
-            _ => {
-                let message = if coerce {
-                    format!("expected JSON number or string, got `{json_val}`")
-                } else {
-                    format!("expected JSON number, got `{json_val}`")
-                };
-                Err(message)
-            }
-        }
+    fn parse_number(number: &serde_json::Number) -> Result<Self, String> {
+        Self::from_json_number(number).ok_or_else(|| {
+            format!(
+                "expected {}, got inconvertible JSON number `{number}`",
+                type_name::<Self>()
+            )
+        })
     }
 
-    fn from_json_to_self(json_val: &JsonValue, coerce: bool) -> Result<Self, String> {
-        match json_val {
-            JsonValue::Number(num_val) => Self::from_json_number(num_val).ok_or_else(|| {
-                format!(
-                    "expected {}, got inconvertible JSON number `{}`",
-                    type_name::<Self>(),
-                    num_val
-                )
-            }),
-            JsonValue::String(str_val) => {
-                if coerce {
-                    str_val.parse::<Self>().map_err(|_| {
-                        format!(
-                            "failed to coerce JSON string `\"{str_val}\"` to {}",
-                            type_name::<Self>()
-                        )
-                    })
-                } else {
-                    Err(format!(
-                        "expected JSON number, got string `\"{str_val}\"`. enable coercion to {} \
-                         with the `coerce` parameter in the field mapping",
-                        type_name::<Self>()
-                    ))
-                }
-            }
-            _ => {
-                let message = if coerce {
-                    format!("expected JSON number or string, got `{json_val}`")
-                } else {
-                    format!("expected JSON number, got `{json_val}`")
-                };
-                Err(message)
-            }
+    fn parse_string(text: &str, coerce: bool) -> Result<Self, String> {
+        if !coerce {
+            return Err(format!(
+                "expected JSON number, got string `\"{text}\"`. enable coercion to {} with the \
+                 `coerce` parameter in the field mapping",
+                type_name::<Self>()
+            ));
         }
+        text.parse().map_err(|_| {
+            format!(
+                "failed to coerce JSON string `\"{text}\"` to {}",
+                type_name::<Self>()
+            )
+        })
     }
 
-    fn from_json(json_val: JsonValue, coerce: bool) -> Result<TantivyValue, String> {
-        Self::from_json_to_self(&json_val, coerce).map(Self::into)
+    fn validate_json(value: &BorrowedJsonValue, coerce: bool) -> Result<(), String> {
+        match value {
+            BorrowedJsonValue::Number(number) => Self::parse_number(&(*number).into()),
+            BorrowedJsonValue::Str(text) => Self::parse_string(text, coerce),
+            _ => return Err(expected_number(value, coerce)),
+        }
+        .map(|_| ())
     }
+
+    fn from_json(value: JsonValue, coerce: bool) -> Result<TantivyValue, String> {
+        match &value {
+            JsonValue::Number(number) => Self::parse_number(number),
+            JsonValue::String(text) => Self::parse_string(text, coerce),
+            _ => return Err(expected_number(value, coerce)),
+        }
+        .map(Into::into)
+    }
+}
+
+fn expected_number(value: impl std::fmt::Display, coerce: bool) -> String {
+    let expected = if coerce { "number or string" } else { "number" };
+    format!("expected JSON {expected}, got `{value}`")
 }
 
 impl NumVal for u64 {
