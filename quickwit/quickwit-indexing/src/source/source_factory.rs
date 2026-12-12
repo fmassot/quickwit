@@ -12,125 +12,136 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
-use async_trait::async_trait;
-use itertools::Itertools;
+use quickwit_config::SourceParams;
 use quickwit_proto::metastore::SourceType;
 use quickwit_proto::types::SourceId;
 use thiserror::Error;
 
-use super::Source;
-use crate::source::SourceRuntime;
+use super::ingest::IngestSource;
+use super::ingest_api_source::IngestApiSource;
+use super::stdin_source::StdinSource;
+use super::{FileSource, Source, SourceRuntime, VecSource, VoidSource};
 
-#[async_trait]
-pub trait SourceFactory: Send + Sync + 'static {
-    async fn create_source(&self, source_runtime: SourceRuntime)
-    -> anyhow::Result<Box<dyn Source>>;
+// Keep construction errors distinct from a top-level metastore NotFound, which the
+// indexing pipeline interprets as a deleted index rather than a failed source startup.
+#[derive(Debug, Error)]
+#[error("failed to create source `{source_id}` of type `{source_type}`. Cause: {error:?}")]
+pub(crate) struct SourceCreationError {
+    source_id: SourceId,
+    source_type: SourceType,
+    #[source]
+    error: anyhow::Error,
 }
 
-#[async_trait]
-pub trait TypedSourceFactory: Send + Sync + 'static {
-    type Source: Source;
-    type Params: serde::de::DeserializeOwned + Send + Sync + 'static;
-
-    async fn typed_create_source(
-        source_runtime: SourceRuntime,
-        source_params: Self::Params,
-    ) -> anyhow::Result<Self::Source>;
+pub(crate) async fn load_source(
+    runtime: SourceRuntime,
+    params: SourceParams,
+) -> Result<Box<dyn Source>, SourceCreationError> {
+    let source_id = runtime.source_id().to_string();
+    let source_type = params.source_type();
+    create_source(runtime, params)
+        .await
+        .map_err(|error| SourceCreationError {
+            source_id,
+            source_type,
+            error,
+        })
 }
 
-#[async_trait]
-impl<T: TypedSourceFactory> SourceFactory for T {
-    async fn create_source(
-        &self,
-        source_runtime: SourceRuntime,
-    ) -> anyhow::Result<Box<dyn Source>> {
-        let typed_params: T::Params =
-            serde_json::from_value(source_runtime.source_config.params())?;
-        let source = Self::typed_create_source(source_runtime, typed_params).await?;
-        Ok(Box::new(source))
-    }
-}
-
-#[derive(Default)]
-pub struct SourceLoader {
-    type_to_factory: HashMap<SourceType, Box<dyn SourceFactory>>,
-}
-
-#[derive(Error, Debug)]
-pub enum SourceLoaderError {
-    #[error(
-        "unknown source type `{requested_source_type}` (available source types are \
-         {available_source_types})"
-    )]
-    UnknownSourceType {
-        requested_source_type: SourceType,
-        available_source_types: String, //< a comma separated list with the available source_type.
-    },
-    #[error("failed to create source `{source_id}` of type `{source_type}`. Cause: {error:?}")]
-    FailedToCreateSource {
-        source_id: SourceId,
-        source_type: SourceType,
-        #[source]
-        error: anyhow::Error,
-    },
-}
-
-impl SourceLoader {
-    pub fn add_source<F: SourceFactory>(&mut self, source_type: SourceType, source_factory: F) {
-        self.type_to_factory
-            .insert(source_type, Box::new(source_factory));
-    }
-
-    pub async fn load_source(
-        &self,
-        source_runtime: SourceRuntime,
-    ) -> Result<Box<dyn Source>, SourceLoaderError> {
-        let source_type = source_runtime.source_config.source_type();
-        let source_id = source_runtime.source_id().to_string();
-        let source_factory = self.type_to_factory.get(&source_type).ok_or_else(|| {
-            SourceLoaderError::UnknownSourceType {
-                requested_source_type: source_type,
-                available_source_types: self.type_to_factory.keys().join(", "),
-            }
-        })?;
-        source_factory
-            .create_source(source_runtime)
-            .await
-            .map_err(|error| SourceLoaderError::FailedToCreateSource {
-                source_type,
-                source_id,
-                error,
-            })
-    }
+async fn create_source(
+    runtime: SourceRuntime,
+    params: SourceParams,
+) -> anyhow::Result<Box<dyn Source>> {
+    let source: Box<dyn Source> = match params {
+        SourceParams::File(params) => Box::new(FileSource::try_new(runtime, params).await?),
+        SourceParams::Ingest => Box::new(IngestSource::new(runtime)),
+        SourceParams::IngestApi => Box::new(IngestApiSource::try_new(runtime).await?),
+        SourceParams::IngestCli => anyhow::bail!("the CLI source requires a file or stdin input"),
+        SourceParams::Stdin => Box::new(StdinSource::new()),
+        SourceParams::Vec(params) => Box::new(VecSource::try_new(runtime, params).await?),
+        SourceParams::Void(_) => Box::new(VoidSource),
+        #[cfg(feature = "gcp-pubsub")]
+        SourceParams::PubSub(params) => {
+            Box::new(super::GcpPubSubSource::try_new(runtime, params).await?)
+        }
+        #[cfg(not(feature = "gcp-pubsub"))]
+        SourceParams::PubSub(_) => {
+            anyhow::bail!("Quickwit was compiled without the `gcp-pubsub` feature")
+        }
+        #[cfg(feature = "kafka")]
+        SourceParams::Kafka(params) => {
+            Box::new(super::KafkaSource::try_new(runtime, params).await?)
+        }
+        #[cfg(not(feature = "kafka"))]
+        SourceParams::Kafka(_) => {
+            anyhow::bail!("Quickwit was compiled without the `kafka` feature")
+        }
+        #[cfg(feature = "kinesis")]
+        SourceParams::Kinesis(params) => {
+            Box::new(super::KinesisSource::try_new(runtime, params).await?)
+        }
+        #[cfg(not(feature = "kinesis"))]
+        SourceParams::Kinesis(_) => {
+            anyhow::bail!("Quickwit was compiled without the `kinesis` feature")
+        }
+        #[cfg(feature = "pulsar")]
+        SourceParams::Pulsar(params) => {
+            Box::new(super::PulsarSource::try_new(runtime, params).await?)
+        }
+        #[cfg(not(feature = "pulsar"))]
+        SourceParams::Pulsar(_) => {
+            anyhow::bail!("Quickwit was compiled without the `pulsar` feature")
+        }
+    };
+    Ok(source)
 }
 
 #[cfg(test)]
 mod tests {
-
-    use std::num::NonZeroUsize;
-
-    use quickwit_config::{SourceConfig, SourceInputFormat, SourceParams};
+    use quickwit_config::{SourceConfig, SourceParams};
     use quickwit_proto::types::IndexUid;
 
-    use crate::source::quickwit_supported_sources;
     use crate::source::tests::SourceRuntimeBuilder;
 
     #[tokio::test]
     async fn test_source_loader_success() -> anyhow::Result<()> {
-        let source_loader = quickwit_supported_sources();
-        let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_config = SourceConfig {
-            source_id: "test-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::void(),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        source_loader.load_source(source_runtime).await?;
+        let config = SourceConfig::for_test("test-source", SourceParams::void());
+        let source = SourceRuntimeBuilder::new(IndexUid::for_test("test-index", 0), config)
+            .build_source()
+            .await?;
+        assert_eq!(source.name(), "VoidSource");
         Ok(())
+    }
+
+    #[cfg(not(feature = "kafka"))]
+    #[tokio::test]
+    async fn test_disabled_connector_reports_missing_feature() {
+        let params = quickwit_config::KafkaSourceParams {
+            topic: "logs".to_string(),
+            client_log_level: None,
+            client_params: serde_json::Value::Null,
+            enable_backfill_mode: false,
+        };
+        let config = SourceConfig::for_test("test-kafka", SourceParams::Kafka(params));
+        let error = SourceRuntimeBuilder::new(IndexUid::for_test("test-index", 0), config)
+            .build_source()
+            .await
+            .err()
+            .expect("Kafka requires the kafka feature");
+        assert!(error.to_string().contains("test-kafka"));
+        assert!(error.to_string().contains("without the `kafka` feature"));
+    }
+
+    #[tokio::test]
+    async fn test_cli_placeholder_is_not_a_runnable_source() {
+        let config = SourceConfig::cli();
+        let source_id = config.source_id.clone();
+        let error = SourceRuntimeBuilder::new(IndexUid::for_test("test-index", 0), config)
+            .build_source()
+            .await
+            .err()
+            .expect("expected CLI placeholder to be rejected");
+        assert!(error.to_string().contains(&source_id));
+        assert!(error.to_string().contains("file or stdin"));
     }
 }

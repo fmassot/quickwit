@@ -38,27 +38,10 @@ use super::shard_consumer::{ShardConsumer, ShardConsumerHandle, ShardConsumerMes
 use crate::actors::DocProcessor;
 use crate::source::kinesis::helpers::get_kinesis_client;
 use crate::source::{
-    BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext,
-    SourceRuntime, TypedSourceFactory,
+    BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext, SourceRuntime,
 };
 
 type ShardId = String;
-
-/// Factory for instantiating a `KafkaSource`.
-pub struct KinesisSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for KinesisSourceFactory {
-    type Source = KinesisSource;
-    type Params = KinesisSourceParams;
-
-    async fn typed_create_source(
-        source_runtime: SourceRuntime,
-        source_params: KinesisSourceParams,
-    ) -> anyhow::Result<Self::Source> {
-        KinesisSource::try_new(source_runtime, source_params).await
-    }
-}
 
 struct ShardConsumerState {
     partition_id: PartitionId,

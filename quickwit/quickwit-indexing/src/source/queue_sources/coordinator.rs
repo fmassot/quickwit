@@ -118,7 +118,7 @@ impl QueueCoordinator {
             ),
             local_state: QueueLocalState::default(),
             pipeline_id: source_runtime.pipeline_id,
-            source_type: source_runtime.source_config.source_type(),
+            source_type: SourceType::File,
             storage_resolver: source_runtime.storage_resolver,
             queue_receiver: QueueReceiver::new(queue.clone(), RECEIVE_POLL_TIMEOUT),
             queue,

@@ -46,9 +46,7 @@ use crate::docs_clustering::Fingerprinter;
 use crate::merge_policy::MergePolicy;
 use crate::metrics::{ACTOR_NAME, BACKPRESSURE_MICROS, INDEXING_PIPELINES};
 use crate::models::{IndexingStatistics, SharedPublishToken};
-use crate::source::{
-    AssignShards, Assignment, SourceActor, SourceRuntime, quickwit_supported_sources,
-};
+use crate::source::{AssignShards, Assignment, SourceActor, SourceRuntime, load_source};
 use crate::split_store::IndexingSplitStore;
 
 pub(crate) const SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
@@ -430,7 +428,6 @@ impl IndexingPipeline {
             .spawn(doc_processor);
         let source_runtime = SourceRuntime {
             pipeline_id: self.params.pipeline_id.clone(),
-            source_config: self.params.source_config.clone(),
             metastore: self.params.metastore.clone(),
             ingester_pool: self.params.ingester_pool.clone(),
             queues_dir_path: self.params.queues_dir_path.clone(),
@@ -439,8 +436,9 @@ impl IndexingPipeline {
             indexing_setting: self.params.indexing_settings.clone(),
             publish_token: self.publish_token.clone(),
         };
+        let source_params = self.params.source_config.source_params.clone();
         let source = ctx
-            .protect_future(quickwit_supported_sources().load_source(source_runtime))
+            .protect_future(load_source(source_runtime, source_params))
             .await?;
         let actor_source = SourceActor::new(source, doc_processor_mailbox);
         let (source_mailbox, source_handle) = ctx

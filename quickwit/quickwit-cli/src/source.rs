@@ -493,10 +493,12 @@ where
     }];
     let source_table = make_table("Source", source_rows, true);
 
-    let params_rows = flatten_json(source.params())
+    // SourceParams is tagged by `source_type`. Display only its `params` payload;
+    // unit variants have no payload and are displayed as null.
+    let mut source_params = serde_json::to_value(source.source_params)?;
+    let params_rows = flatten_json(source_params["params"].take())
         .into_iter()
-        .map(|(key, value)| ParamsRow { key, value })
-        .sorted_by(|left, right| left.key.cmp(&right.key));
+        .map(|(key, value)| ParamsRow { key, value });
     let params_table = make_table("Parameters", params_rows, false);
 
     let checkpoint_rows = checkpoint
@@ -590,10 +592,8 @@ async fn reset_checkpoint_cli(args: ResetCheckpointArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Recursively flattens a JSON object into a vector of `(path, value)` tuples where `path`
-/// represents the full path of each property in the original object. For instance, `{"root": true,
-/// "parent": {"child": 0}}` yields `[("root", true), ("parent.child", 0)]`. Arrays are not
-/// flattened.
+/// Flatten object properties into `(path, value)` pairs sorted by full path, regardless of
+/// JSON map iteration order. Arrays are not flattened.
 fn flatten_json(value: JsonValue) -> Vec<(String, JsonValue)> {
     let mut acc = Vec::new();
     let mut values = vec![(String::new(), value)];
@@ -612,8 +612,9 @@ fn flatten_json(value: JsonValue) -> Vec<(String, JsonValue)> {
             }
             continue;
         }
-        acc.push((root, value))
+        acc.push((root, value));
     }
+    acc.sort_by(|left, right| left.0.cmp(&right.0));
     acc
 }
 
@@ -818,6 +819,21 @@ mod tests {
                 assume_yes: true,
             }));
         assert_eq!(command, expected_command);
+    }
+
+    #[test]
+    fn test_describe_source_without_params() {
+        let source = SourceConfig::for_test("logs", SourceParams::Ingest);
+        let (_, params, _) =
+            make_describe_source_tables(SourceCheckpoint::default(), [source], "logs").unwrap();
+        let expected = vec![ParamsRow {
+            key: String::new(),
+            value: JsonValue::Null,
+        }];
+        assert_eq!(
+            params.to_string(),
+            make_table("Parameters", expected, false).to_string()
+        );
     }
 
     #[test]

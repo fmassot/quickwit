@@ -29,7 +29,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tracing::{error, info};
 
-use super::{BatchBuilder, Source, SourceContext, TypedSourceFactory};
+use super::{BatchBuilder, Source, SourceContext};
 use crate::actors::DocProcessor;
 use crate::source::SourceRuntime;
 
@@ -228,21 +228,6 @@ impl Source for IngestApiSource {
 
     fn observable_state(&self) -> JsonValue {
         serde_json::to_value(&self.counters).unwrap()
-    }
-}
-
-pub struct IngestApiSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for IngestApiSourceFactory {
-    type Source = IngestApiSource;
-    type Params = ();
-
-    async fn typed_create_source(
-        source_runtime: SourceRuntime,
-        _: (),
-    ) -> anyhow::Result<Self::Source> {
-        IngestApiSource::try_new(source_runtime).await
     }
 }
 

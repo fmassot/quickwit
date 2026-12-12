@@ -45,27 +45,10 @@ use crate::actors::DocProcessor;
 use crate::metrics::KAFKA_REBALANCE_TOTAL;
 use crate::models::{NewPublishLock, PublishLock};
 use crate::source::{
-    BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext,
-    SourceRuntime, TypedSourceFactory,
+    BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext, SourceRuntime,
 };
 
 type GroupId = String;
-
-/// Factory for instantiating a `KafkaSource`.
-pub struct KafkaSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for KafkaSourceFactory {
-    type Source = KafkaSource;
-    type Params = KafkaSourceParams;
-
-    async fn typed_create_source(
-        source_runtime: SourceRuntime,
-        params: KafkaSourceParams,
-    ) -> anyhow::Result<Self::Source> {
-        KafkaSource::try_new(source_runtime, params).await
-    }
-}
 
 #[derive(Debug)]
 enum KafkaEvent {
@@ -862,7 +845,7 @@ mod kafka_broker_tests {
     use crate::actors::DocProcessor;
     use crate::source::test_setup_helper::setup_index;
     use crate::source::tests::SourceRuntimeBuilder;
-    use crate::source::{RawDocBatch, SourceActor, quickwit_supported_sources};
+    use crate::source::{RawDocBatch, SourceActor};
 
     fn create_base_consumer(group_id: &str) -> BaseConsumer {
         ClientConfig::new()
@@ -1388,17 +1371,16 @@ mod kafka_broker_tests {
         let topic = append_random_suffix("test-kafka-source--topic");
         create_topic(&admin_client, &topic, 3).await?;
 
-        let source_loader = quickwit_supported_sources();
         {
             // Test Kafka source with empty topic.
             let metastore = metastore_for_test();
             let index_id = append_random_suffix("test-kafka-source--index");
             let (source_id, source_config) = get_source_config(&topic, "earliest");
             let index_uid = setup_index(metastore.clone(), &index_id, &source_config, &[]).await;
-            let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config)
+            let source = SourceRuntimeBuilder::new(index_uid, source_config)
                 .with_metastore(metastore)
-                .build();
-            let source = source_loader.load_source(source_runtime).await?;
+                .build_source()
+                .await?;
             let (doc_processor_mailbox, doc_processor_inbox) =
                 universe.create_test_mailbox::<DocProcessor>();
             let source_actor = SourceActor::new(source, doc_processor_mailbox);
@@ -1448,12 +1430,12 @@ mod kafka_broker_tests {
             let index_id = append_random_suffix("test-kafka-source--index");
             let (source_id, source_config) = get_source_config(&topic, "earliest");
             let index_uid = setup_index(metastore.clone(), &index_id, &source_config, &[]).await;
-            let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config)
+            let source = SourceRuntimeBuilder::new(index_uid, source_config)
                 .with_metastore(metastore)
-                .build();
+                .build_source()
+                .await?;
             let (doc_processor_mailbox, doc_processor_inbox) =
                 universe.create_test_mailbox::<DocProcessor>();
-            let source = source_loader.load_source(source_runtime).await?;
             let source_actor = SourceActor::new(source, doc_processor_mailbox);
             let (_source_mailbox, source_handle) = universe.spawn_builder().spawn(source_actor);
             let (exit_status, exit_state) = source_handle.join().await;
@@ -1523,10 +1505,10 @@ mod kafka_broker_tests {
                 ],
             )
             .await;
-            let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config)
+            let source = SourceRuntimeBuilder::new(index_uid, source_config)
                 .with_metastore(metastore)
-                .build();
-            let source = source_loader.load_source(source_runtime).await?;
+                .build_source()
+                .await?;
             let (doc_processor_mailbox, doc_processor_inbox) =
                 universe.create_test_mailbox::<DocProcessor>();
             let source_actor = SourceActor::new(source, doc_processor_mailbox);
@@ -1577,10 +1559,10 @@ mod kafka_broker_tests {
             let index_id = append_random_suffix("test-kafka-source--index");
             let (source_id, source_config) = get_source_config(&topic, "latest");
             let index_uid = setup_index(metastore.clone(), &index_id, &source_config, &[]).await;
-            let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config)
+            let source = SourceRuntimeBuilder::new(index_uid, source_config)
                 .with_metastore(metastore)
-                .build();
-            let source = source_loader.load_source(source_runtime).await?;
+                .build_source()
+                .await?;
             let (doc_processor_mailbox, doc_processor_inbox) =
                 universe.create_test_mailbox::<DocProcessor>();
             let source_actor = SourceActor::new(source, doc_processor_mailbox);
