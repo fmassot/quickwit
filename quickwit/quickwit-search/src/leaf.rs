@@ -1801,6 +1801,29 @@ impl CanSplitDoBetter {
             }
         }
     }
+
+    /// Returns whether progressive frontier-wave scheduling can prune or strip sort fields from
+    /// remaining splits once earlier splits populate the top-k hits.
+    fn supports_progressive_pruning(&self, request: &SearchRequest) -> bool {
+        if request.max_hits == 0 {
+            return false;
+        }
+        match self {
+            CanSplitDoBetter::Uninformative | CanSplitDoBetter::FindTraceIdsAggregation(_) => false,
+            CanSplitDoBetter::SplitIdHigher(_) => {
+                // Without sort fields, older splits can only be skipped when neither aggregations
+                // nor an exact total hit count require visiting every split.
+                request.aggregation_request.is_none() && request.count_hits() != CountHits::CountAll
+            }
+            CanSplitDoBetter::SplitTimestampHigher { .. }
+            | CanSplitDoBetter::SplitTimestampLower(_) => {
+                // Even when `CountAll` or aggregations require visiting remaining splits,
+                // `disable_search_request_hits` clears `sort_fields` so older non-overlapping
+                // splits avoid warming the timestamp fast field.
+                true
+            }
+        }
+    }
 }
 
 /// Searches multiple splits, potentially in multiple indexes, sitting on different storages and
@@ -2291,31 +2314,6 @@ pub async fn single_doc_mapping_leaf_search(
     // Use the original request to compute query factors once.
     let query_cost = compute_query_cost(&request)?;
 
-    // Determine which uncached splits to process locally vs offload.
-    let ScheduleSearchTaskResult {
-        local_search_tasks,
-        offloaded_search_tasks,
-    } = schedule_search_tasks(
-        uncached_splits,
-        &searcher_context,
-        query_cost.complexity_factor,
-        query_cost.warmup_memory_factor,
-    )
-    .await;
-
-    let has_offloaded_tasks = !offloaded_search_tasks.is_empty();
-
-    // Offload splits to Lambda.
-    let run_offloaded_search_tasks_fut = run_offloaded_search_tasks(
-        &searcher_context,
-        &request,
-        &doc_mapper,
-        index_storage.uri().clone(),
-        offloaded_search_tasks,
-        &incremental_merge_collector_arc,
-    );
-
-    // Spawn local split search tasks.
     let leaf_search_context = Arc::new(LeafSearchContext {
         searcher_context: searcher_context.clone(),
         split_outcome_counters,
@@ -2323,35 +2321,83 @@ pub async fn single_doc_mapping_leaf_search(
         doc_mapper: doc_mapper.clone(),
         split_filter: split_filter_arc.clone(),
     });
-    let run_local_search_tasks_fut = run_local_search_tasks(
-        local_search_tasks,
-        index_storage,
-        split_filter_arc,
-        leaf_search_context,
-    );
 
-    // Each path stores its own outcome on completion (offloaded → true,
-    // local → false). The load after `tokio::join!` therefore observes the
-    // value written by whichever future finished last: lambda was the
-    // bottleneck iff the offloaded path is the last one to write.
-    let offloaded_is_bottleneck = AtomicBool::new(false);
-    let timed_local_fut = async {
-        run_local_search_tasks_fut.await;
-        offloaded_is_bottleneck.store(false, Ordering::Relaxed);
-    };
-    let timed_offloaded_fut = async {
-        let result = run_offloaded_search_tasks_fut.await;
-        offloaded_is_bottleneck.store(true, Ordering::Relaxed);
-        result
-    };
-    let (offloaded_res, ()) = tokio::join!(timed_offloaded_fut, timed_local_fut);
-    offloaded_res?;
+    let has_lambda_offload = searcher_context.lambda_invoker.is_some()
+        && searcher_context.searcher_config.lambda.is_some();
+    let use_pruning_waves = !has_lambda_offload
+        && uncached_splits.len() > INITIAL_PRUNING_WAVE_SPLITS
+        && split_filter_arc
+            .read()
+            .unwrap()
+            .supports_progressive_pruning(&request);
 
-    // We defensively ensure that lambda bottleneck is set to 0 if there were no lambdas.
-    let lambda_bottleneck: u64 = if has_offloaded_tasks {
-        u64::from(offloaded_is_bottleneck.load(Ordering::Relaxed))
-    } else {
+    let lambda_bottleneck: u64 = if use_pruning_waves {
+        let num_requested_docs = request.start_offset.saturating_add(request.max_hits);
+        run_local_splits_in_pruning_waves(
+            uncached_splits,
+            num_requested_docs,
+            query_cost,
+            index_storage,
+            split_filter_arc,
+            leaf_search_context,
+        )
+        .await;
         0u64
+    } else {
+        // Determine which uncached splits to process locally vs offload.
+        let ScheduleSearchTaskResult {
+            local_search_tasks,
+            offloaded_search_tasks,
+        } = schedule_search_tasks(
+            uncached_splits,
+            &searcher_context,
+            query_cost.complexity_factor,
+            query_cost.warmup_memory_factor,
+        )
+        .await;
+
+        let has_offloaded_tasks = !offloaded_search_tasks.is_empty();
+
+        // Offload splits to Lambda.
+        let run_offloaded_search_tasks_fut = run_offloaded_search_tasks(
+            &searcher_context,
+            &request,
+            &doc_mapper,
+            index_storage.uri().clone(),
+            offloaded_search_tasks,
+            &incremental_merge_collector_arc,
+        );
+
+        let run_local_search_tasks_fut = run_local_search_tasks(
+            local_search_tasks,
+            index_storage,
+            split_filter_arc,
+            leaf_search_context,
+        );
+
+        // Each path stores its own outcome on completion (offloaded → true,
+        // local → false). The load after `tokio::join!` therefore observes the
+        // value written by whichever future finished last: lambda was the
+        // bottleneck iff the offloaded path is the last one to write.
+        let offloaded_is_bottleneck = AtomicBool::new(false);
+        let timed_local_fut = async {
+            run_local_search_tasks_fut.await;
+            offloaded_is_bottleneck.store(false, Ordering::Relaxed);
+        };
+        let timed_offloaded_fut = async {
+            let result = run_offloaded_search_tasks_fut.await;
+            offloaded_is_bottleneck.store(true, Ordering::Relaxed);
+            result
+        };
+        let (offloaded_res, ()) = tokio::join!(timed_offloaded_fut, timed_local_fut);
+        offloaded_res?;
+
+        // We defensively ensure that lambda bottleneck is set to 0 if there were no lambdas.
+        if has_offloaded_tasks {
+            u64::from(offloaded_is_bottleneck.load(Ordering::Relaxed))
+        } else {
+            0u64
+        }
     };
 
     // we can't use unwrap_or_clone because mutexes aren't Clone
@@ -2375,6 +2421,101 @@ pub async fn single_doc_mapping_leaf_search(
         .get_or_insert_default()
         .lambda_bottleneck = lambda_bottleneck;
     Ok(leaf_search_response)
+}
+
+/// Initial number of hit-collecting splits launched in the first frontier wave for prunable
+/// top-k queries. Subsequent waves double (`4 -> 8 -> 16 -> 32 ...`) so sparse queries ramp up
+/// concurrency exponentially in O(log N) waves, while dense queries prune older splits before
+/// requesting permits or warming fast fields.
+const INITIAL_PRUNING_WAVE_SPLITS: usize = 4;
+
+/// Collects the next frontier wave of splits from `remaining_splits`, pruning splits whose hits
+/// are provably dominated by `split_filter_arc` (`PrunedBeforeWarmup`).
+///
+/// Invariant: permits are never requested across wave boundaries, so unpolled permit futures
+/// cannot hold warmup download slots or memory reservations while active splits run.
+fn collect_next_pruning_wave(
+    remaining_splits: &mut impl Iterator<Item = (SplitIdAndFooterOffsets, SearchRequest)>,
+    target_hit_collecting_splits: usize,
+    num_requested_docs: u64,
+    cumulative_scheduled_docs: &mut u64,
+    split_filter_arc: &Arc<RwLock<CanSplitDoBetter>>,
+    split_outcome_counters: &Arc<SplitSearchOutcomeCounters>,
+) -> Vec<(SplitIdAndFooterOffsets, SearchRequest)> {
+    let mut wave_splits = Vec::with_capacity(target_hit_collecting_splits);
+    let mut hit_collecting_splits = 0usize;
+
+    for (split, search_request) in remaining_splits {
+        let Some(simplified_search_request) =
+            simplify_search_request(search_request, &split, split_filter_arc)
+        else {
+            let mut leaf_search_state_guard =
+                SplitSearchStateGuard::new(split_outcome_counters.clone());
+            leaf_search_state_guard.set_state(SplitSearchState::PrunedBeforeWarmup);
+            continue;
+        };
+        let collects_hits = simplified_search_request.max_hits > 0;
+        if collects_hits {
+            hit_collecting_splits += 1;
+            *cumulative_scheduled_docs = cumulative_scheduled_docs.saturating_add(split.num_docs);
+        }
+        wave_splits.push((split, simplified_search_request));
+        if hit_collecting_splits >= target_hit_collecting_splits
+            && *cumulative_scheduled_docs >= num_requested_docs
+        {
+            break;
+        }
+    }
+    wave_splits
+}
+
+async fn run_local_splits_in_pruning_waves(
+    uncached_splits: Vec<(SplitIdAndFooterOffsets, SearchRequest)>,
+    num_requested_docs: u64,
+    query_cost: crate::cost::QueryCost,
+    index_storage: Arc<dyn Storage>,
+    split_filter_arc: Arc<RwLock<CanSplitDoBetter>>,
+    leaf_search_context: Arc<LeafSearchContext>,
+) {
+    let mut remaining_splits = uncached_splits.into_iter();
+    let mut target_wave_splits = INITIAL_PRUNING_WAVE_SPLITS;
+    let mut cumulative_scheduled_docs = 0u64;
+
+    loop {
+        let wave_splits = collect_next_pruning_wave(
+            &mut remaining_splits,
+            target_wave_splits,
+            num_requested_docs,
+            &mut cumulative_scheduled_docs,
+            &split_filter_arc,
+            &leaf_search_context.split_outcome_counters,
+        );
+        if wave_splits.is_empty() {
+            break;
+        }
+        let ScheduleSearchTaskResult {
+            local_search_tasks,
+            offloaded_search_tasks,
+        } = schedule_search_tasks(
+            wave_splits,
+            &leaf_search_context.searcher_context,
+            query_cost.complexity_factor,
+            query_cost.warmup_memory_factor,
+        )
+        .await;
+        debug_assert!(
+            offloaded_search_tasks.is_empty(),
+            "pruning waves are only used when lambda offload is disabled"
+        );
+        run_local_search_tasks(
+            local_search_tasks,
+            index_storage.clone(),
+            split_filter_arc.clone(),
+            leaf_search_context.clone(),
+        )
+        .await;
+        target_wave_splits = target_wave_splits.saturating_mul(2);
+    }
 }
 
 async fn run_local_search_tasks(
@@ -2468,8 +2609,13 @@ async fn process_partial_result_cache(
     split_outcome_counters: Arc<SplitSearchOutcomeCounters>,
     incremental_merge_collector: &mut IncrementalCollector,
 ) -> Result<Vec<(SplitIdAndFooterOffsets, SearchRequest)>, SearchError> {
+    if !leaf_search_cache.is_enabled() {
+        return Ok(split_with_req);
+    }
     let mut uncached_splits: Vec<(SplitIdAndFooterOffsets, SearchRequest)> =
         Vec::with_capacity(split_with_req.len());
+    // Use `buffered` rather than `buffer_unordered` so `uncached_splits` preserves the
+    // `CanSplitDoBetter::optimize_split_order` ordering required for progressive split pruning.
     let mut cached_responses = stream::iter(split_with_req)
         .map(|(split, search_request)| async move {
             let cached_response = leaf_search_cache
@@ -2477,7 +2623,7 @@ async fn process_partial_result_cache(
                 .await;
             ((split, search_request), cached_response)
         })
-        .buffer_unordered(128);
+        .buffered(128);
     while let Some(((split, search_request), cached_response)) = cached_responses.next().await {
         if let Some(cached_response) = cached_response {
             let mut split_search_guard = SplitSearchStateGuard::new(split_outcome_counters.clone());
@@ -3885,6 +4031,125 @@ mod tests {
             ascending.record_new_worst_hit(&hit(start_ns - 2_000_000_000));
             assert!(!ascending.should_collect_hits(&split));
         }
+    }
+
+    #[test]
+    fn test_collect_next_pruning_wave_prunes_older_splits_and_preserves_excluded_mature_split() {
+        let base_request = SearchRequest {
+            query_ast: serde_json::to_string(&BoolQuery {
+                must: vec![QueryAst::MatchAll],
+                ..Default::default()
+            })
+            .unwrap(),
+            max_hits: 100,
+            sort_fields: vec![quickwit_proto::search::SortField {
+                field_name: "timestamp".to_string(),
+                sort_order: SortOrder::Desc as i32,
+                sort_datetime_format: None,
+            }],
+            count_hits: CountHits::Underestimate as i32,
+            ..Default::default()
+        };
+        let splits_with_requests: Vec<(SplitIdAndFooterOffsets, SearchRequest)> = (0..10)
+            .rev()
+            .map(|sec| {
+                let split = SplitIdAndFooterOffsets {
+                    split_id: format!("split_{sec:02}"),
+                    num_docs: 60,
+                    timestamp_start: Some(sec * 10),
+                    timestamp_end: Some(sec * 10 + 9),
+                    is_mature: sec == 2,
+                    ..Default::default()
+                };
+                (split, base_request.clone())
+            })
+            .collect();
+
+        let split_filter = Arc::new(RwLock::new(CanSplitDoBetter::SplitTimestampHigher {
+            timestamp: None,
+            split_id_excluded_from_pruning: Some("split_02".to_string()),
+        }));
+        let counters = Arc::new(SplitSearchOutcomeCounters::default());
+        let mut remaining = splits_with_requests.into_iter();
+        let mut cumulative_docs = 0u64;
+
+        // First wave needs >= 4 splits and >= 100 docs (4 * 60 = 240 >= 100).
+        let first_wave = collect_next_pruning_wave(
+            &mut remaining,
+            INITIAL_PRUNING_WAVE_SPLITS,
+            100,
+            &mut cumulative_docs,
+            &split_filter,
+            &counters,
+        );
+        assert_eq!(first_wave.len(), 4);
+        assert_eq!(first_wave[0].0.split_id, "split_09");
+        assert_eq!(first_wave[3].0.split_id, "split_06");
+        assert_eq!(counters.pruned_before_warmup.get(), 0);
+
+        // Simulate Wave 1 filling top-100 with worst timestamp 65.2s (ceil -> 66s).
+        // Remaining splits are split_05..split_00 (timestamp_end 59, 49, 39, 29, 19, 9).
+        // Only split_02 (excluded mature split) should survive; the other 5 must be pruned.
+        split_filter
+            .write()
+            .unwrap()
+            .record_new_worst_hit(&PartialHit {
+                sort_value: Some(quickwit_proto::search::SortByValue {
+                    sort_value: Some(SortValue::I64(65_200_000_000)),
+                }),
+                ..Default::default()
+            });
+
+        let second_wave = collect_next_pruning_wave(
+            &mut remaining,
+            INITIAL_PRUNING_WAVE_SPLITS * 2,
+            100,
+            &mut cumulative_docs,
+            &split_filter,
+            &counters,
+        );
+        assert_eq!(second_wave.len(), 1);
+        assert_eq!(second_wave[0].0.split_id, "split_02");
+        assert_eq!(second_wave[0].1.max_hits, 100);
+        assert_eq!(counters.pruned_before_warmup.get(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_process_partial_result_cache_preserves_split_order() {
+        let cache = LeafSearchCache::new(
+            &quickwit_config::CacheConfig::default_with_memory_capacity(ByteSize::mib(2)),
+        );
+        let request = SearchRequest {
+            max_hits: 10,
+            ..Default::default()
+        };
+        let splits: Vec<(SplitIdAndFooterOffsets, SearchRequest)> = (0..12)
+            .rev()
+            .map(|idx| {
+                (
+                    SplitIdAndFooterOffsets {
+                        split_id: format!("split_{idx:02}"),
+                        ..Default::default()
+                    },
+                    request.clone(),
+                )
+            })
+            .collect();
+        let expected_ids: Vec<String> = splits.iter().map(|(s, _)| s.split_id.clone()).collect();
+        let searcher_context = SearcherContext::for_test();
+        let merge_collector =
+            make_merge_collector(&request, searcher_context.get_aggregation_limits()).unwrap();
+        let mut incremental = IncrementalCollector::new(merge_collector);
+        let uncached = process_partial_result_cache(
+            &cache,
+            splits,
+            Arc::new(SplitSearchOutcomeCounters::default()),
+            &mut incremental,
+        )
+        .await
+        .unwrap();
+        let actual_ids: Vec<String> = uncached.into_iter().map(|(s, _)| s.split_id).collect();
+        assert_eq!(actual_ids, expected_ids);
     }
 
     mod proptest_greedy_batch {
