@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::ops::Deref;
 
 use anyhow::ensure;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config_value::ConfigValue;
-use crate::qw_env_vars::QW_DISABLE_DOCS_CLUSTERING;
+use crate::qw_env_vars::{QW_DISABLE_DOCS_CLUSTERING, QW_DOCS_CLUSTERING_TIME_BUCKET_SECS};
 
 const JSON_PATH_SEPARATOR: &str = ".";
 
@@ -74,21 +75,40 @@ impl DocsClusteringConfigBuilder {
     ) -> anyhow::Result<Option<DocsClusteringConfig>> {
         let disable_override =
             ConfigValue::<bool, QW_DISABLE_DOCS_CLUSTERING>::none().resolve_optional(env_vars)?;
-
-        let Some(config_builder) = config_builder_opt else {
+        if disable_override == Some(true) {
             return Ok(None);
+        }
+
+        let time_bucket_secs_override =
+            ConfigValue::<u64, QW_DOCS_CLUSTERING_TIME_BUCKET_SECS>::none()
+                .resolve_optional(env_vars)?;
+
+        let mut policies = match config_builder_opt {
+            Some(config_builder) => config_builder.policies,
+            None => Vec::new(),
         };
 
-        match disable_override {
-            Some(true) => Ok(None),
-            Some(false) | None => {
-                let config = DocsClusteringConfig {
-                    policies: config_builder.policies,
-                };
-                config.validate()?;
-                Ok(Some(config))
-            }
+        if let Some(secs) = time_bucket_secs_override
+            && let Some(interval) = NonZeroU64::new(secs)
+            && !policies
+                .iter()
+                .any(|policy| matches!(policy, ClusteringPolicy::TimeBucket { .. }))
+        {
+            policies.insert(
+                0,
+                ClusteringPolicy::TimeBucket {
+                    time_bucket: TimeBucketPolicy::with_interval(interval),
+                },
+            );
         }
+
+        if policies.is_empty() {
+            return Ok(None);
+        }
+
+        let config = DocsClusteringConfig { policies };
+        config.validate()?;
+        Ok(Some(config))
     }
 }
 
@@ -109,6 +129,9 @@ impl DocsClusteringConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, untagged)]
 pub enum ClusteringPolicy {
+    /// Partitions documents into fixed-width buckets of the index timestamp field, ordered
+    /// chronologically across the split, before applying subsequent clustering policies.
+    TimeBucket { time_bucket: TimeBucketPolicy },
     /// Clusters documents using structure and configured field fingerprints.
     Fingerprint { fingerprint: FingerprintPolicy },
 }
@@ -116,12 +139,120 @@ pub enum ClusteringPolicy {
 impl ClusteringPolicy {
     fn validate(&self) -> anyhow::Result<()> {
         match self {
+            Self::TimeBucket { .. } => {}
             Self::Fingerprint { fingerprint } => {
                 fingerprint.validate()?;
             }
         }
         Ok(())
     }
+}
+
+/// Ordering direction for [`TimeBucketPolicy`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeBucketOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+fn default_sort_leaves_by_timestamp() -> bool {
+    true
+}
+
+/// Configuration for partitioning a split into fixed-width time buckets before fingerprint
+/// clustering.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeBucketPolicy {
+    /// Bucket width in seconds (must be `>= 1`). Accepts integer seconds or a human-readable
+    /// duration with `s`, `m`, `h`, or `d` suffix (e.g. `10s`, `60s`, `1m`, `5m`).
+    #[serde(
+        deserialize_with = "deserialize_time_bucket_interval_secs",
+        serialize_with = "serialize_time_bucket_interval_secs"
+    )]
+    pub interval: NonZeroU64,
+    /// Ordering of time buckets across the split (`asc` or `desc`, defaults to `asc`).
+    #[serde(default)]
+    pub order: TimeBucketOrder,
+    /// Whether documents inside each leaf cluster are ordered by timestamp according to `order`
+    /// (defaults to `true`) so `BlockwiseLinear` fast-field blocks stay monotonic.
+    #[serde(default = "default_sort_leaves_by_timestamp")]
+    pub sort_leaves_by_timestamp: bool,
+}
+
+impl TimeBucketPolicy {
+    pub fn with_interval(interval: NonZeroU64) -> Self {
+        Self {
+            interval,
+            order: TimeBucketOrder::Asc,
+            sort_leaves_by_timestamp: true,
+        }
+    }
+}
+
+fn parse_interval_secs(raw: &str) -> Result<NonZeroU64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("time_bucket interval must not be empty".to_string());
+    }
+    let digit_len = trimmed
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digit_len == 0 {
+        return Err(format!("invalid time_bucket interval `{raw}`"));
+    }
+    let (digits, unit) = trimmed.split_at(digit_len);
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid time_bucket interval `{raw}`"))?;
+    let multiplier: u64 = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => {
+            return Err(format!(
+                "unsupported unit `{unit}` in time_bucket interval `{raw}` (expected s, m, h, or \
+                 d)"
+            ));
+        }
+    };
+    let total_secs = count
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("time_bucket interval `{raw}` overflows u64 seconds"))?;
+    NonZeroU64::new(total_secs)
+        .ok_or_else(|| "time_bucket interval must be at least 1 second".to_string())
+}
+
+fn deserialize_time_bucket_interval_secs<'de, D>(deserializer: D) -> Result<NonZeroU64, D::Error>
+where D: Deserializer<'de> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawInterval {
+        Secs(u64),
+        DurationStr(String),
+    }
+
+    match RawInterval::deserialize(deserializer)? {
+        RawInterval::Secs(secs) => NonZeroU64::new(secs)
+            .ok_or_else(|| serde::de::Error::custom("time_bucket interval must be >= 1 second")),
+        RawInterval::DurationStr(text) => {
+            parse_interval_secs(&text).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+fn serialize_time_bucket_interval_secs<S>(
+    interval: &NonZeroU64,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&format!("{}s", interval.get()))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -516,5 +647,50 @@ mod tests {
         assert!(serialized_config.contains("fingerprint:"));
         assert!(serialized_config.contains("kind: structure"));
         assert!(!serialized_config.contains("grouping:"));
+    }
+
+    #[test]
+    fn build_accepts_time_bucket_policy_and_env_override() {
+        let config = build_config(
+            r#"
+- time_bucket:
+    interval: 1m
+    order: asc
+- fingerprint:
+    - kind: structure
+"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.policies.len(), 2);
+        match &config.policies[0] {
+            super::ClusteringPolicy::TimeBucket { time_bucket } => {
+                assert_eq!(time_bucket.interval.get(), 60);
+                assert_eq!(time_bucket.order, super::TimeBucketOrder::Asc);
+                assert!(time_bucket.sort_leaves_by_timestamp);
+            }
+            other => panic!("expected TimeBucket policy, got {other:?}"),
+        }
+
+        let env_vars = HashMap::from([(
+            "QW_DOCS_CLUSTERING_TIME_BUCKET_SECS".to_string(),
+            "10".to_string(),
+        )]);
+        let overridden = build_config_with_env(
+            r#"
+- fingerprint:
+    - kind: structure
+"#,
+            &env_vars,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(overridden.policies.len(), 2);
+        match &overridden.policies[0] {
+            super::ClusteringPolicy::TimeBucket { time_bucket } => {
+                assert_eq!(time_bucket.interval.get(), 10);
+            }
+            other => panic!("expected prepended TimeBucket policy, got {other:?}"),
+        }
     }
 }
