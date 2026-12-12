@@ -1435,24 +1435,51 @@ pub fn ensure_all_indexes_found(
     })
 }
 
+/// Resolve and validate against the same indexes for execution and plan inspection.
+/// No matching index is distinct from matching indexes with no relevant splits:
+/// only the latter have a schema against which we can resolve the query.
+async fn resolve_search_request(
+    metastore: &MetastoreServiceClient,
+    search_request: &SearchRequest,
+) -> crate::Result<Option<(Vec<IndexMetadata>, RequestMetadata)>> {
+    let indexes = metastore
+        .list_indexes_metadata(ListIndexesMetadataRequest {
+            index_id_patterns: search_request.index_id_patterns.clone(),
+        })
+        .await?
+        .deserialize_indexes_metadata()
+        .await?;
+    if !search_request.ignore_missing_indexes {
+        ensure_all_indexes_found(&indexes, &search_request.index_id_patterns)?;
+    }
+    if indexes.is_empty() {
+        return Ok(None);
+    }
+    let metadata = validate_request_and_build_metadata(&indexes, search_request)?;
+    Ok(Some((indexes, metadata)))
+}
+
 async fn refine_and_list_matches(
     metastore: &MetastoreServiceClient,
     search_request: &mut SearchRequest,
-    indexes_metadata: Vec<IndexMetadata>,
-    query_ast_resolved: QueryAst,
-    sort_fields_is_datetime: HashMap<String, bool>,
-    timestamp_field_opt: Option<String>,
-) -> crate::Result<Vec<SplitMetadata>> {
-    let index_uids = indexes_metadata
-        .iter()
-        .map(|index_metadata| index_metadata.index_uid.clone())
+    indexes: Vec<IndexMetadata>,
+    metadata: RequestMetadata,
+) -> crate::Result<(Vec<SplitMetadata>, IndexesMetasForLeafSearch)> {
+    let RequestMetadata {
+        query_ast_resolved,
+        timestamp_field_opt,
+        sort_fields_is_datetime,
+        indexes_meta_for_leaf_search,
+    } = metadata;
+    let index_uids = indexes
+        .into_iter()
+        .map(|index| index.index_uid)
         .collect_vec();
     search_request.query_ast = serde_json::to_string(&query_ast_resolved)?;
 
     // convert search_after datetime values from input datetime format to nanos.
     convert_search_after_datetime_values(search_request, &sort_fields_is_datetime)?;
 
-    // update_search_after_datetime_in_nanos(&mut search_request)?;
     if let Some(timestamp_field) = &timestamp_field_opt {
         refine_start_end_timestamp_from_ast(
             &query_ast_resolved,
@@ -1473,7 +1500,7 @@ async fn refine_and_list_matches(
         metastore,
     )
     .await?;
-    Ok(split_metadatas)
+    Ok((split_metadatas, indexes_meta_for_leaf_search))
 }
 
 /// Fetches the list of splits and their metadata from the metastore
@@ -1483,39 +1510,11 @@ async fn plan_splits_for_root_search(
     metastore: &MetastoreServiceClient,
     query_features: &mut QueryFeatureCounts,
 ) -> crate::Result<(Vec<SplitMetadata>, IndexesMetasForLeafSearch)> {
-    let list_indexes_metadatas_request = ListIndexesMetadataRequest {
-        index_id_patterns: search_request.index_id_patterns.clone(),
-    };
-    let indexes_metadata: Vec<IndexMetadata> = metastore
-        .list_indexes_metadata(list_indexes_metadatas_request)
-        .await?
-        .deserialize_indexes_metadata()
-        .await?;
-
-    if !search_request.ignore_missing_indexes {
-        ensure_all_indexes_found(&indexes_metadata[..], &search_request.index_id_patterns[..])?;
-    }
-
-    if indexes_metadata.is_empty() {
+    let Some((indexes, metadata)) = resolve_search_request(metastore, search_request).await? else {
         return Ok((Vec::new(), HashMap::default()));
-    }
-
-    let request_metadata = validate_request_and_build_metadata(&indexes_metadata, search_request)?;
-    *query_features = QueryFeatureCounts::from_query_ast(&request_metadata.query_ast_resolved);
-
-    let split_metadatas = refine_and_list_matches(
-        metastore,
-        search_request,
-        indexes_metadata,
-        request_metadata.query_ast_resolved,
-        request_metadata.sort_fields_is_datetime,
-        request_metadata.timestamp_field_opt,
-    )
-    .await?;
-    Ok((
-        split_metadatas,
-        request_metadata.indexes_meta_for_leaf_search,
-    ))
+    };
+    *query_features = QueryFeatureCounts::from_query_ast(&metadata.query_ast_resolved);
+    refine_and_list_matches(metastore, search_request, indexes, metadata).await
 }
 
 /// Emits exactly one event on success, error, or cancellation, using all leaf
@@ -1642,19 +1641,8 @@ pub async fn search_plan(
     mut search_request: SearchRequest,
     metastore: &MetastoreServiceClient,
 ) -> crate::Result<SearchPlanResponse> {
-    let list_indexes_metadatas_request = ListIndexesMetadataRequest {
-        index_id_patterns: search_request.index_id_patterns.clone(),
-    };
-    let indexes_metadata: Vec<IndexMetadata> = metastore
-        .list_indexes_metadata(list_indexes_metadatas_request)
-        .await?
-        .deserialize_indexes_metadata()
-        .await?;
-
-    if !search_request.ignore_missing_indexes {
-        ensure_all_indexes_found(&indexes_metadata[..], &search_request.index_id_patterns[..])?;
-    }
-    if indexes_metadata.is_empty() {
+    let Some((indexes, metadata)) = resolve_search_request(metastore, &search_request).await?
+    else {
         return Ok(SearchPlanResponse {
             result: serde_json::to_string(&SearchPlanResponseRest {
                 quickwit_ast: QueryAst::MatchAll,
@@ -1663,29 +1651,18 @@ pub async fn search_plan(
                 storage_requests: StorageRequestCount::default(),
             })?,
         });
-    }
-    let doc_mapper = build_doc_mapper(
-        &indexes_metadata[0].index_config.doc_mapping,
-        &indexes_metadata[0].index_config.search_settings,
-    )
-    .map_err(|err| SearchError::Internal(format!("failed to build doc mapper. cause: {err}")))?;
+    };
+    let first_index = &indexes[0].index_config;
+    let doc_mapper = build_doc_mapper(&first_index.doc_mapping, &first_index.search_settings)
+        .map_err(|err| {
+            SearchError::Internal(format!("failed to build doc mapper. cause: {err}"))
+        })?;
+    let quickwit_ast = metadata.query_ast_resolved.clone();
+    let (split_metadatas, _) =
+        refine_and_list_matches(metastore, &mut search_request, indexes, metadata).await?;
 
-    let request_metadata = validate_request_and_build_metadata(&indexes_metadata, &search_request)?;
-    let split_metadatas = refine_and_list_matches(
-        metastore,
-        &mut search_request,
-        indexes_metadata,
-        request_metadata.query_ast_resolved.clone(),
-        request_metadata.sort_fields_is_datetime,
-        request_metadata.timestamp_field_opt,
-    )
-    .await?;
-
-    let (query, mut warmup_info) = doc_mapper.query(
-        doc_mapper.schema(),
-        request_metadata.query_ast_resolved.clone(),
-        true,
-    )?;
+    let (query, mut warmup_info) =
+        doc_mapper.query(doc_mapper.schema(), quickwit_ast.clone(), true)?;
     let merge_collector = make_merge_collector(&search_request, Default::default())?;
     warmup_info.merge(merge_collector.warmup_info());
     warmup_info.simplify();
@@ -1704,40 +1681,24 @@ pub async fn search_plan(
     } else {
         0
     };
-    let sstable_query_count = warmup_info.term_dict_fields.len()
-        + warmup_info
-            .terms_grouped_by_field
-            .values()
-            .map(|terms: &HashMap<tantivy::Term, bool>| terms.len())
-            .sum::<usize>()
-        + warmup_info
-            .term_ranges_grouped_by_field
-            .values()
-            .map(|terms: &HashMap<_, bool>| terms.len())
-            .sum::<usize>();
-    let position_query_count = warmup_info
+    // Each term or range needs a dictionary and postings lookup, and optionally positions.
+    let terms = warmup_info
         .terms_grouped_by_field
         .values()
-        .map(|terms: &HashMap<tantivy::Term, bool>| {
-            terms
-                .values()
-                .filter(|load_position| **load_position)
-                .count()
-        })
-        .sum::<usize>()
-        + warmup_info
-            .term_ranges_grouped_by_field
-            .values()
-            .map(|terms: &HashMap<_, bool>| {
-                terms
-                    .values()
-                    .filter(|load_position| **load_position)
-                    .count()
-            })
-            .sum::<usize>();
+        .flat_map(HashMap::values);
+    let ranges = warmup_info
+        .term_ranges_grouped_by_field
+        .values()
+        .flat_map(HashMap::values);
+    let mut sstable_query_count = warmup_info.term_dict_fields.len();
+    let mut position_query_count = 0;
+    for &needs_positions in terms.chain(ranges) {
+        sstable_query_count += 1;
+        position_query_count += usize::from(needs_positions);
+    }
     Ok(SearchPlanResponse {
         result: serde_json::to_string(&SearchPlanResponseRest {
-            quickwit_ast: request_metadata.query_ast_resolved,
+            quickwit_ast,
             tantivy_ast: format!("{query:#?}"),
             searched_splits: split_ids,
             storage_requests: StorageRequestCount {
@@ -4936,18 +4897,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_search_plan_multiple_splits() -> anyhow::Result<()> {
-        use quickwit_query::MatchAllOrNone;
-        use quickwit_query::query_ast::{FullTextMode, FullTextParams, FullTextQuery};
+    async fn test_planning_no_indexes_vs_no_splits() -> anyhow::Result<()> {
+        for has_index in [false, true] {
+            let mut mock = MockMetastoreService::new();
+            let mut indexes = Vec::new();
+            if has_index {
+                indexes.push(IndexMetadata::for_test("logs-1", "ram:///logs-1"));
+                mock.expect_list_splits()
+                    .times(2)
+                    .returning(|_| Ok(ServiceStream::empty()));
+            }
+            mock.expect_list_indexes_metadata()
+                .times(2)
+                .returning(move |_| Ok(ListIndexesMetadataResponse::for_test(indexes.clone())));
+            let metastore = MetastoreServiceClient::from_mock(mock);
+            let mut request = SearchRequest {
+                index_id_patterns: vec!["logs-*".to_string()],
+                query_ast: qast_json_helper("error", &["body"]),
+                ..Default::default()
+            };
+            let plan = search_plan(request.clone(), &metastore).await?;
+            let plan: SearchPlanResponseRest = serde_json::from_str(&plan.result)?;
+            let (splits, leaf_indexes) = plan_splits_for_root_search(
+                &mut request,
+                &metastore,
+                &mut QueryFeatureCounts::default(),
+            )
+            .await?;
+            assert!(splits.is_empty());
+            assert!(plan.searched_splits.is_empty());
+            if has_index {
+                assert_eq!(leaf_indexes.len(), 1);
+                assert_eq!(
+                    plan.quickwit_ast,
+                    serde_json::from_str::<QueryAst>(&request.query_ast)?
+                );
+                assert!(!plan.tantivy_ast.is_empty());
+            } else {
+                assert!(leaf_indexes.is_empty());
+                assert_eq!(plan.quickwit_ast, QueryAst::MatchAll);
+                assert!(plan.tantivy_ast.is_empty());
+                assert_eq!(plan.storage_requests, StorageRequestCount::default());
+            }
+        }
+        Ok(())
+    }
 
-        let search_request = quickwit_proto::search::SearchRequest {
-            index_id_patterns: vec!["test-index".to_string()],
-            query_ast: qast_json_helper("test-query", &["body"]),
-            max_hits: 10,
-            ..Default::default()
-        };
+    fn search_plan_metastore(index_id: &str) -> MetastoreServiceClient {
         let mut mock_metastore = MockMetastoreService::new();
-        let index_metadata = IndexMetadata::for_test("test-index", "ram:///test-index");
+        let index_metadata = IndexMetadata::for_test(index_id, "ram:///test-index");
         let index_uid = index_metadata.index_uid.clone();
         mock_metastore
             .expect_list_indexes_metadata()
@@ -4970,12 +4968,22 @@ mod tests {
                 let splits_response = ListSplitsResponse::try_from_splits(splits).unwrap();
                 Ok(ServiceStream::from(vec![Ok(splits_response)]))
             });
-        let search_response = search_plan(
-            search_request,
-            &MetastoreServiceClient::from_mock(mock_metastore),
-        )
-        .await
-        .unwrap();
+        MetastoreServiceClient::from_mock(mock_metastore)
+    }
+
+    #[tokio::test]
+    async fn test_search_plan_multiple_splits() -> anyhow::Result<()> {
+        use quickwit_query::MatchAllOrNone;
+        use quickwit_query::query_ast::{FullTextMode, FullTextParams, FullTextQuery};
+
+        let search_request = quickwit_proto::search::SearchRequest {
+            index_id_patterns: vec!["test-index".to_string()],
+            query_ast: qast_json_helper("test-query", &["body"]),
+            max_hits: 10,
+            ..Default::default()
+        };
+        let search_response =
+            search_plan(search_request, &search_plan_metastore("test-index")).await?;
         let response: SearchPlanResponseRest =
             serde_json::from_str(&search_response.result).unwrap();
         assert_eq!(
@@ -5024,31 +5032,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_search_plan_missing_index() -> anyhow::Result<()> {
-        let mut mock_metastore = MockMetastoreService::new();
-        let index_metadata = IndexMetadata::for_test("test-index1", "ram:///test-index");
-        let index_uid = index_metadata.index_uid.clone();
-        mock_metastore
-            .expect_list_indexes_metadata()
-            .returning(move |_index_ids_query| {
-                Ok(ListIndexesMetadataResponse::for_test(vec![
-                    index_metadata.clone(),
-                ]))
-            });
-        mock_metastore
-            .expect_list_splits()
-            .returning(move |_filter| {
-                let splits = vec![
-                    MockSplitBuilder::new("split1")
-                        .with_index_uid(&index_uid)
-                        .build(),
-                    MockSplitBuilder::new("split2")
-                        .with_index_uid(&index_uid)
-                        .build(),
-                ];
-                let splits_response = ListSplitsResponse::try_from_splits(splits).unwrap();
-                Ok(ServiceStream::from(vec![Ok(splits_response)]))
-            });
-        let mock_metastore_service = MetastoreServiceClient::from_mock(mock_metastore);
+        let mock_metastore_service = search_plan_metastore("test-index1");
 
         // plan with ignore_missing_indexes=true succeeds
         search_plan(
