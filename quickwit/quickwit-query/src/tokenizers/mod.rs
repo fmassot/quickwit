@@ -64,7 +64,10 @@ pub fn create_default_quickwit_tokenizer_manager() -> TokenizerManager {
         .filter(LowerCaser)
         .build();
     tokenizer_manager.register("chinese_compatible", chinese_tokenizer, true);
-    tokenizer_manager.register(
+    // `AsciiFoldingFilter` runs after `LowerCaser` on the `source_code_*` analyzers and folds
+    // Unicode small capitals (e.g. U+1D00 'ᴀ') to ASCII uppercase ("A"), so these analyzers
+    // perform lowercasing but do not guarantee the absence of `b'A'..=b'Z'` in emitted tokens.
+    tokenizer_manager.register_with_ascii_uppercase_guarantee(
         "source_code_default",
         TextAnalyzer::builder(CodeTokenizer::default())
             .filter(RemoveLongFilter::limit(DEFAULT_REMOVE_TOKEN_LENGTH))
@@ -72,8 +75,9 @@ pub fn create_default_quickwit_tokenizer_manager() -> TokenizerManager {
             .filter(AsciiFoldingFilter)
             .build(),
         true,
+        false,
     );
-    tokenizer_manager.register(
+    tokenizer_manager.register_with_ascii_uppercase_guarantee(
         "source_code_with_hex",
         TextAnalyzer::builder(CodeTokenizer::with_hex_support())
             .filter(RemoveLongFilter::limit(DEFAULT_REMOVE_TOKEN_LENGTH))
@@ -81,6 +85,7 @@ pub fn create_default_quickwit_tokenizer_manager() -> TokenizerManager {
             .filter(AsciiFoldingFilter)
             .build(),
         true,
+        false,
     );
     let unicode_segmenter_tokenizer = TextAnalyzer::builder(UnicodeSegmenterTokenizer)
         .filter(LowerCaser)

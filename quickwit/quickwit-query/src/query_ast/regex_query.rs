@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-pub use prefix::{AutomatonQuery, JsonPathPrefix};
+pub use prefix::{AutomatonQuery, JsonPathPrefix, RejectAsciiUppercase};
 use serde::{Deserialize, Serialize};
 use tantivy::Term;
 use tantivy::schema::{Field, FieldType, JsonObjectOptions, Schema as TantivySchema};
@@ -163,17 +163,41 @@ impl BuildTantivyAst for RegexQuery {
         context: &BuildTantivyAstContext,
     ) -> Result<TantivyQueryAst, InvalidQuery> {
         let resolved = self.to_resolved(context.schema, Some(context.tokenizer_manager))?;
-
-        let regex = tantivy_fst::Regex::new(&resolved.regex).context("failed to parse regex")?;
-        let regex_automaton_with_path = JsonPathPrefix {
-            prefix: resolved.json_path.unwrap_or_default(),
-            automaton: regex.into(),
-        };
-        let regex_query_with_path = AutomatonQuery {
-            field: resolved.field,
-            automaton: Arc::new(regex_automaton_with_path),
-        };
-        Ok(regex_query_with_path.into())
+        let regex =
+            Arc::new(tantivy_fst::Regex::new(&resolved.regex).context("failed to parse regex")?);
+        let reject_ascii_uppercase = context
+            .tokenizer_manager
+            .field_guarantees_no_ascii_uppercase(context.schema, resolved.field)
+            && (!matches!(
+                context.schema.get_field_entry(resolved.field).field_type(),
+                FieldType::JsonObject(_)
+            ) || resolved
+                .json_path
+                .as_ref()
+                .map(|prefix| !prefix.is_empty())
+                .unwrap_or(false));
+        let prefix = resolved.json_path.unwrap_or_default();
+        if reject_ascii_uppercase {
+            let regex_automaton_with_path = JsonPathPrefix {
+                prefix,
+                automaton: Arc::new(RejectAsciiUppercase(regex)),
+            };
+            Ok(AutomatonQuery {
+                field: resolved.field,
+                automaton: Arc::new(regex_automaton_with_path),
+            }
+            .into())
+        } else {
+            let regex_automaton_with_path = JsonPathPrefix {
+                prefix,
+                automaton: regex,
+            };
+            Ok(AutomatonQuery {
+                field: resolved.field,
+                automaton: Arc::new(regex_automaton_with_path),
+            }
+            .into())
+        }
     }
 }
 
@@ -183,6 +207,59 @@ mod prefix {
     use tantivy::query::{AutomatonWeight, EnableScoring, Query, Weight};
     use tantivy::schema::Field;
     use tantivy_fst::Automaton;
+
+    /// Wraps a shared [`Automaton`] for a field whose tokenizer guarantees that indexed string
+    /// values never contain ASCII uppercase bytes (`b'A'..=b'Z'`, `0x41..=0x5A`).
+    ///
+    /// Rejecting `b'A'..=b'Z'` transitions preserves the exact set of matched lowercased terms
+    /// while preventing case-insensitive automatons (such as the automatic `(?i)` prefix added for
+    /// lowercased fields) from matching SSTable index block boundaries spanning `'9'..'a'`
+    /// (`0x39..0x61`) and coalescing multi-megabyte ranges of unrelated dictionary blocks.
+    pub struct RejectAsciiUppercase<A>(pub Arc<A>);
+
+    impl<A> Clone for RejectAsciiUppercase<A> {
+        fn clone(&self) -> Self {
+            RejectAsciiUppercase(self.0.clone())
+        }
+    }
+
+    impl<A: Automaton> Automaton for RejectAsciiUppercase<A> {
+        type State = Option<A::State>;
+
+        #[inline(always)]
+        fn start(&self) -> Self::State {
+            Some(self.0.start())
+        }
+
+        #[inline(always)]
+        fn is_match(&self, state: &Self::State) -> bool {
+            match state {
+                Some(inner) => self.0.is_match(inner),
+                None => false,
+            }
+        }
+
+        #[inline(always)]
+        fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
+            if byte.is_ascii_uppercase() {
+                return None;
+            }
+            state.as_ref().map(|inner| self.0.accept(inner, byte))
+        }
+
+        #[inline(always)]
+        fn can_match(&self, state: &Self::State) -> bool {
+            match state {
+                Some(inner) => self.0.can_match(inner),
+                None => false,
+            }
+        }
+
+        #[inline(always)]
+        fn will_always_match(&self, _state: &Self::State) -> bool {
+            false
+        }
+    }
 
     pub struct JsonPathPrefix<A> {
         pub prefix: Vec<u8>,
@@ -544,5 +621,39 @@ mod tests {
         assert!(matches!(abegh, JsonPathPrefixState::Inner(_)));
         assert!(automaton.can_match(&abegh));
         assert!(automaton.is_match(&abegh));
+    }
+
+    #[test]
+    fn test_reject_ascii_uppercase_automaton() {
+        use super::RejectAsciiUppercase;
+
+        let case_insensitive = Arc::new(Regex::new("(?i)conn.*").unwrap());
+        let wrapped = RejectAsciiUppercase(case_insensitive);
+
+        // Lowercase "conn1" matches normally.
+        let mut state = wrapped.start();
+        for &byte in b"conn1" {
+            state = wrapped.accept(&state, byte);
+            assert!(wrapped.can_match(&state));
+        }
+        assert!(wrapped.is_match(&state));
+
+        // ASCII uppercase 'C' immediately transitions to a dead state (`!can_match`), preventing
+        // SSTable block-range checks across ('9'..'a') from matching 'C'.
+        let upper_state = wrapped.accept(&wrapped.start(), b'C');
+        assert!(!wrapped.can_match(&upper_state));
+        assert!(!wrapped.is_match(&upper_state));
+
+        // Inside `JsonPathPrefix`, uppercase bytes in the JSON path prefix must still match.
+        let json_wrapped = JsonPathPrefix {
+            prefix: b"ServiceName\0s".to_vec(),
+            automaton: Arc::new(wrapped),
+        };
+        let mut json_state = json_wrapped.start();
+        for &byte in b"ServiceName\0sconn1" {
+            json_state = json_wrapped.accept(&json_state, byte);
+            assert!(json_wrapped.can_match(&json_state));
+        }
+        assert!(json_wrapped.is_match(&json_state));
     }
 }
