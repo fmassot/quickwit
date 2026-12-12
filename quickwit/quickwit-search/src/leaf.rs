@@ -608,19 +608,26 @@ async fn warm_up_automatons(
                 let inv_idx = inv_idx.clone();
                 let automaton = automaton.clone();
                 warm_up_futures.push(async move {
-                    let automaton = crate::search_thread_pool()
+                    let (automaton, required_bytes) = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority(priority, move || {
                             let Automaton::Regex(path, regex) = automaton;
+                            let required_bytes =
+                                quickwit_query::query_ast::extract_required_bytes_from_regex(
+                                    &regex,
+                                );
                             let automaton =
                                 get_or_compile_cached_fst_regex(&regex).ok_or_else(|| {
                                     SearchError::InvalidArgument(format!(
                                         "failed to parse regex `{regex}` during warmup"
                                     ))
                                 })?;
-                            Ok::<_, SearchError>(quickwit_query::query_ast::JsonPathPrefix {
-                                automaton,
-                                prefix: path.unwrap_or_default(),
-                            })
+                            Ok::<_, SearchError>((
+                                quickwit_query::query_ast::JsonPathPrefix {
+                                    automaton,
+                                    prefix: path.unwrap_or_default(),
+                                },
+                                required_bytes,
+                            ))
                         })
                         .await
                         .map_err(|_| {
@@ -630,7 +637,11 @@ async fn warm_up_automatons(
                         // The callback API preserves request priority, unlike Tantivy's concrete
                         // executor.
                         inv_idx
-                            .warm_postings_automaton(automaton.clone(), cpu_intensive_executor)
+                            .warm_postings_automaton_with_required_bytes(
+                                automaton.clone(),
+                                required_bytes,
+                                cpu_intensive_executor,
+                            )
                             .await
                             .map_err(|error| {
                                 SearchError::from(error).with_context("failed to load automaton")
@@ -660,8 +671,9 @@ async fn warm_up_automatons(
                         }))
                     };
                     let bitset = inv_idx
-                        .create_bitset_for_automaton(
+                        .create_bitset_for_automaton_with_required_bytes(
                             automaton,
+                            required_bytes,
                             segment_reader.max_doc(),
                             timed_executor,
                         )

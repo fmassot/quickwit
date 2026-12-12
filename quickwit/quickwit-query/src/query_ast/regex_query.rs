@@ -163,6 +163,7 @@ impl BuildTantivyAst for RegexQuery {
         context: &BuildTantivyAstContext,
     ) -> Result<TantivyQueryAst, InvalidQuery> {
         let resolved = self.to_resolved(context.schema, Some(context.tokenizer_manager))?;
+        let required_bytes = super::extract_required_bytes_from_regex(&resolved.regex);
 
         let regex = tantivy_fst::Regex::new(&resolved.regex).context("failed to parse regex")?;
         let regex_automaton_with_path = JsonPathPrefix {
@@ -172,6 +173,7 @@ impl BuildTantivyAst for RegexQuery {
         let regex_query_with_path = AutomatonQuery {
             field: resolved.field,
             automaton: Arc::new(regex_automaton_with_path),
+            required_bytes,
         };
         Ok(regex_query_with_path.into())
     }
@@ -271,6 +273,7 @@ mod prefix {
     pub struct AutomatonQuery<A> {
         pub automaton: Arc<A>,
         pub field: Field,
+        pub required_bytes: Option<tantivy::termdict::RequiredBytes>,
     }
 
     impl<A> std::fmt::Debug for AutomatonQuery<A> {
@@ -278,6 +281,7 @@ mod prefix {
             f.debug_struct("AutomatonQuery")
                 .field("field", &self.field)
                 .field("automaton", &std::any::type_name::<A>())
+                .field("required_bytes", &self.required_bytes)
                 .finish()
         }
     }
@@ -287,6 +291,7 @@ mod prefix {
             AutomatonQuery {
                 automaton: self.automaton.clone(),
                 field: self.field,
+                required_bytes: self.required_bytes,
             }
         }
     }
@@ -295,10 +300,10 @@ mod prefix {
     where A::State: Clone
     {
         fn weight(&self, _enabled_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-            Ok(Box::new(AutomatonWeight::<A>::new(
-                self.field,
-                self.automaton.clone(),
-            )))
+            Ok(Box::new(
+                AutomatonWeight::<A>::new(self.field, self.automaton.clone())
+                    .with_required_bytes(self.required_bytes),
+            ))
         }
     }
 }
