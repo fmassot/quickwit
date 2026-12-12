@@ -403,6 +403,19 @@ encoding_rs = "=0.8.35"
 [patch.crates-io]
 sasl2-sys = { git = "https://github.com/quickwit-oss/rust-sasl/", rev = "085a4c7" }
 
+# Local Tantivy branch `fmassot/perf-blockwise-linear-date-histogram` (PR 12).
+[patch."https://github.com/quickwit-oss/tantivy/"]
+jitexpr = { path = "../../tantivy/jitexpr" }
+ownedbytes = { path = "../../tantivy/ownedbytes" }
+tantivy = { path = "../../tantivy" }
+tantivy-bitpacker = { path = "../../tantivy/bitpacker" }
+tantivy-columnar = { path = "../../tantivy/columnar" }
+tantivy-common = { path = "../../tantivy/common" }
+tantivy-query-grammar = { path = "../../tantivy/query-grammar" }
+tantivy-sstable = { path = "../../tantivy/sstable" }
+tantivy-stacker = { path = "../../tantivy/stacker" }
+tantivy-tokenizer-api = { path = "../../tantivy/tokenizer-api" }
+
 ## this patched version of tracing helps better understand what happens inside futures (when are
 ## they polled, how long does poll take...)
 #tracing = { git = "https://github.com/trinity-1686a/tracing.git", rev = "6806cac3" }
