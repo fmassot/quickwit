@@ -54,6 +54,7 @@ use quickwit_storage::{
 };
 use tantivy::aggregation::AggContextParams;
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
+use tantivy::aggregation::bucket::DateHistogramAggregationReq;
 use tantivy::collector::Collector;
 use tantivy::directory::FileSlice;
 use tantivy::fastfield::FastFieldReaders;
@@ -64,6 +65,9 @@ use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::*;
 
+use crate::blockwise_histogram_warmup::{
+    collect_date_histogram_only_fast_fields, warm_up_fastfield_for_date_histograms,
+};
 use crate::collector::{IncrementalCollector, make_collector_for_split, make_merge_collector};
 use crate::cost::{compute_query_cost, compute_split_query_cost};
 use crate::leaf_cache::LeafSearchCache;
@@ -331,6 +335,7 @@ pub(crate) async fn warmup(
     split_id: &str,
     warmup_memory: Option<&SplitWarmupMemory>,
     tokenizer_manager: Option<&quickwit_query::tokenizers::TokenizerManager>,
+    date_histogram_fast_fields: &HashMap<String, Vec<DateHistogramAggregationReq>>,
 ) -> crate::Result<WarmupOutcome> {
     debug!(warmup_info=?warmup_info);
 
@@ -367,7 +372,11 @@ pub(crate) async fn warmup(
     .instrument(debug_span!("warm_up_full_term_dictionaries"));
     let warm_up_fastfields_future = run_cancellable(
         abort_token.as_ref(),
-        warm_up_fastfields(searcher, &warmup_info.fast_fields),
+        warm_up_fastfields(
+            searcher,
+            &warmup_info.fast_fields,
+            date_histogram_fast_fields,
+        ),
     )
     .instrument(debug_span!("warm_up_fastfields"));
     let warm_up_fieldnorms_future = run_cancellable(
@@ -491,13 +500,25 @@ async fn warm_up_fastfield(
 async fn warm_up_fastfields(
     searcher: &Searcher,
     fast_fields: &HashSet<FastFieldWarmupInfo>,
+    date_histogram_fast_fields: &HashMap<String, Vec<DateHistogramAggregationReq>>,
 ) -> crate::Result<()> {
-    let mut warm_up_futures = Vec::new();
+    let mut warm_up_futures: Vec<futures::future::BoxFuture<'_, crate::Result<()>>> = Vec::new();
     for segment_reader in searcher.segment_readers() {
         let fast_field_reader = segment_reader.fast_fields();
         for fast_field in fast_fields {
-            let warm_up_fut = warm_up_fastfield(fast_field_reader, fast_field);
-            warm_up_futures.push(Box::pin(warm_up_fut));
+            if !fast_field.with_subfields
+                && let Some(date_histogram_reqs) = date_histogram_fast_fields.get(&fast_field.name)
+            {
+                let warm_up_fut = warm_up_fastfield_for_date_histograms(
+                    fast_field_reader,
+                    fast_field,
+                    date_histogram_reqs,
+                );
+                warm_up_futures.push(Box::pin(warm_up_fut));
+            } else {
+                let warm_up_fut = warm_up_fastfield(fast_field_reader, fast_field);
+                warm_up_futures.push(Box::pin(warm_up_fut));
+            }
         }
     }
     futures::future::try_join_all(warm_up_futures).await?;
@@ -1084,11 +1105,17 @@ async fn leaf_search_single_split(
         .await
         .map_err(|_| SearchError::Internal("query compilation task panicked".to_string()))??;
 
-    let collector_warmup_info = if single_bucket_histogram_plan.is_some() {
-        WarmupInfo::default()
-    } else {
-        collector.warmup_info()
-    };
+    let (date_histogram_fast_fields, collector_warmup_info) =
+        if single_bucket_histogram_plan.is_some() {
+            (HashMap::new(), WarmupInfo::default())
+        } else {
+            let date_histogram_fast_fields = collect_date_histogram_only_fast_fields(
+                &search_request,
+                &collector,
+                &warmup_info.fast_fields,
+            );
+            (date_histogram_fast_fields, collector.warmup_info())
+        };
     warmup_info.merge(collector_warmup_info);
     warmup_info.simplify();
 
@@ -1156,6 +1183,7 @@ async fn leaf_search_single_split(
             &split_id,
             Some(warmup_memory.as_ref()),
             Some(ctx.doc_mapper.tokenizer_manager()),
+            &date_histogram_fast_fields,
         )
         .instrument(warmup_span.clone())
         .await
@@ -3539,6 +3567,7 @@ mod tests {
         // Runs warmup, returning its outcome and the terms that `on_absent` was invoked with.
         async fn run(searcher: &Searcher, warmup_info: &WarmupInfo) -> (WarmupOutcome, Vec<Term>) {
             let reported = std::sync::Mutex::new(Vec::new());
+            let empty_date_histograms = HashMap::new();
             let outcome = warmup(
                 searcher,
                 warmup_info,
@@ -3550,6 +3579,7 @@ mod tests {
                 "split",
                 None,
                 None,
+                &empty_date_histograms,
             )
             .await
             .unwrap();
@@ -3656,6 +3686,7 @@ mod tests {
                 let (_, warmup_info, ast) = doc_mapper
                     .query_and_ast(searcher.schema().clone(), ast, false)
                     .unwrap();
+                let empty_date_histograms = HashMap::new();
                 let WarmupOutcome::Ready(hits) = warmup(
                     &searcher,
                     &warmup_info,
@@ -3665,6 +3696,7 @@ mod tests {
                     "split",
                     None,
                     Some(doc_mapper.tokenizer_manager()),
+                    &empty_date_histograms,
                 )
                 .await
                 .unwrap() else {
@@ -3887,6 +3919,7 @@ mod tests {
             }]),
             ..Default::default()
         };
+        let empty_date_histograms = HashMap::new();
         let outcome = warmup(
             &searcher,
             &warmup_info,
@@ -3896,6 +3929,7 @@ mod tests {
             "split",
             None,
             None,
+            &empty_date_histograms,
         )
         .await
         .unwrap();
