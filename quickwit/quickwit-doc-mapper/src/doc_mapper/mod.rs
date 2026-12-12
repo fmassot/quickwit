@@ -498,6 +498,40 @@ mod tests {
     }
 
     #[test]
+    fn test_numeric_validation_matches_indexing() {
+        let mapper: DocMapper = serde_json::from_str(
+            r#"{
+            "field_mappings": [
+                {"name": "signed", "type": "array<i64>", "coerce": true},
+                {"name": "unsigned", "type": "u64", "coerce": false},
+                {"name": "ratio", "type": "f64", "coerce": true}
+            ]
+        }"#,
+        )
+        .unwrap();
+        for doc in [
+            r#"{"signed":[null,"-2",3],"unsigned":18446744073709551615,"ratio":"2.5"}"#,
+            r#"{"signed":"-9223372036854775808","unsigned":null,"ratio":1}"#,
+        ] {
+            test_validate_doc_aux(&mapper, doc).unwrap();
+            mapper.doc_from_json_str(doc).unwrap();
+        }
+        for doc in [
+            r#"{"signed":[1,null,"bad"]}"#,
+            r#"{"signed":9223372036854775808}"#,
+            r#"{"signed":1.5}"#,
+            r#"{"unsigned":-1}"#,
+            r#"{"unsigned":"1"}"#,
+            r#"{"unsigned":[null]}"#,
+            r#"{"ratio":false}"#,
+        ] {
+            let validation_error = test_validate_doc_aux(&mapper, doc).unwrap_err();
+            let indexing_error = mapper.doc_from_json_str(doc).unwrap_err();
+            assert_eq!(validation_error, indexing_error, "{doc}");
+        }
+    }
+
+    #[test]
     fn test_validate_doc_timestamp() {
         const JSON_CONFIG_TS_AT_ROOT: &str = r#"{
             "timestamp_field": "timestamp",
