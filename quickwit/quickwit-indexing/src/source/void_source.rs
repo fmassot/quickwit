@@ -16,11 +16,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quickwit_actors::{ActorExitStatus, HEARTBEAT, Mailbox};
-use quickwit_config::VoidSourceParams;
 use serde_json::Value as JsonValue;
 
 use crate::actors::DocProcessor;
-use crate::source::{Source, SourceContext, SourceRuntime, TypedSourceFactory};
+use crate::source::{Source, SourceContext};
 
 pub struct VoidSource;
 
@@ -44,51 +43,25 @@ impl Source for VoidSource {
     }
 }
 
-pub struct VoidSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for VoidSourceFactory {
-    type Source = VoidSource;
-
-    type Params = VoidSourceParams;
-
-    async fn typed_create_source(
-        _source_runtime: SourceRuntime,
-        _params: VoidSourceParams,
-    ) -> anyhow::Result<VoidSource> {
-        Ok(VoidSource)
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
-    use std::num::NonZeroUsize;
-
     use quickwit_actors::{Health, Supervisable, Universe};
-    use quickwit_config::{SourceInputFormat, SourceParams};
+    use quickwit_config::{SourceConfig, SourceParams};
     use quickwit_proto::types::IndexUid;
     use serde_json::json;
 
     use super::*;
     use crate::actors::DocProcessor;
+    use crate::source::SourceActor;
     use crate::source::tests::SourceRuntimeBuilder;
-    use crate::source::{SourceActor, SourceConfig, quickwit_supported_sources};
 
     #[tokio::test]
     async fn test_void_source_loading() {
         let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_config = SourceConfig {
-            source_id: "test-void-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::void(),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        let source = quickwit_supported_sources()
-            .load_source(source_runtime)
+        let source_config = SourceConfig::for_test("test-void-source", SourceParams::void());
+        let source = SourceRuntimeBuilder::new(index_uid, source_config)
+            .build_source()
             .await
             .unwrap();
         assert_eq!(source.name(), "VoidSource");
@@ -98,19 +71,12 @@ mod tests {
     async fn test_void_source_running() -> anyhow::Result<()> {
         let universe = Universe::with_accelerated_time();
         let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_config = SourceConfig {
-            source_id: "test-void-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::void(),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        let void_source =
-            VoidSourceFactory::typed_create_source(source_runtime, VoidSourceParams).await?;
+        let source_config = SourceConfig::for_test("test-void-source", SourceParams::void());
+        let void_source = SourceRuntimeBuilder::new(index_uid, source_config)
+            .build_source()
+            .await?;
         let (doc_processor_mailbox, _) = universe.create_test_mailbox::<DocProcessor>();
-        let void_source_actor = SourceActor::new(Box::new(void_source), doc_processor_mailbox);
+        let void_source_actor = SourceActor::new(void_source, doc_processor_mailbox);
         let (_, void_source_handle) = universe.spawn_builder().spawn(void_source_actor);
         matches!(void_source_handle.check_health(true), Health::Healthy);
         let (actor_termination, observed_state) = void_source_handle.quit().await;

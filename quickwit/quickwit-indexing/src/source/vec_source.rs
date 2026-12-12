@@ -26,7 +26,7 @@ use tracing::info;
 
 use super::BatchBuilder;
 use crate::actors::DocProcessor;
-use crate::source::{Source, SourceContext, SourceRuntime, TypedSourceFactory};
+use crate::source::{Source, SourceContext, SourceRuntime};
 
 pub struct VecSource {
     source_id: SourceId,
@@ -43,16 +43,11 @@ impl fmt::Debug for VecSource {
     }
 }
 
-pub struct VecSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for VecSourceFactory {
-    type Source = VecSource;
-    type Params = VecSourceParams;
-    async fn typed_create_source(
+impl VecSource {
+    pub(super) async fn try_new(
         source_runtime: SourceRuntime,
         source_params: VecSourceParams,
-    ) -> anyhow::Result<Self::Source> {
+    ) -> anyhow::Result<Self> {
         let checkpoint = source_runtime.fetch_checkpoint().await?;
         let partition = PartitionId::from(source_params.partition.as_str());
         let next_item_idx = checkpoint
@@ -130,11 +125,9 @@ impl Source for VecSource {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
-
     use bytes::Bytes;
     use quickwit_actors::{Actor, Command, Universe};
-    use quickwit_config::{SourceConfig, SourceInputFormat, SourceParams};
+    use quickwit_config::{SourceConfig, SourceParams};
     use quickwit_proto::types::IndexUid;
     use serde_json::json;
 
@@ -158,17 +151,11 @@ mod tests {
             partition: "partition".to_string(),
         };
         let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_config = SourceConfig {
-            source_id: "test-vec-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::Vec(params.clone()),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        let vec_source = VecSourceFactory::typed_create_source(source_runtime, params).await?;
-        let vec_source_actor = SourceActor::new(Box::new(vec_source), doc_processor_mailbox);
+        let source_config = SourceConfig::for_test("test-vec-source", SourceParams::Vec(params));
+        let vec_source = SourceRuntimeBuilder::new(index_uid, source_config)
+            .build_source()
+            .await?;
+        let vec_source_actor = SourceActor::new(vec_source, doc_processor_mailbox);
         assert_eq!(
             vec_source_actor.name(),
             r#"VecSource { source_id: "test-vec-source" }"#
@@ -204,20 +191,14 @@ mod tests {
             partition: "".to_string(),
         };
         let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_config = SourceConfig {
-            source_id: "test-vec-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::Vec(params.clone()),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
+        let first_unread_doc = params.docs[2].clone();
+        let source_config = SourceConfig::for_test("test-vec-source", SourceParams::Vec(params));
         let source_delta = SourceCheckpointDelta::from_range(0u64..2u64);
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config)
+        let vec_source = SourceRuntimeBuilder::new(index_uid, source_config)
             .with_mock_metastore(Some(source_delta))
-            .build();
-        let vec_source = VecSourceFactory::typed_create_source(source_runtime, params).await?;
-        let vec_source_actor = SourceActor::new(Box::new(vec_source), doc_processor_mailbox);
+            .build_source()
+            .await?;
+        let vec_source_actor = SourceActor::new(vec_source, doc_processor_mailbox);
         let (_vec_source_mailbox, vec_source_handle) =
             universe.spawn_builder().spawn(vec_source_actor);
         let (actor_termination, last_observation) = vec_source_handle.join().await;
@@ -226,6 +207,8 @@ mod tests {
         let messages = doc_processor_inbox.drain_for_test();
         let batch = messages[0].downcast_ref::<RawDocBatch>().unwrap();
         assert_eq!(&batch.docs[0], "2");
+        // Loading typed parameters must not re-encode the source's Bytes buffers.
+        assert_eq!(batch.docs[0].as_ptr(), first_unread_doc.as_ptr());
         Ok(())
     }
 }

@@ -26,7 +26,7 @@ use super::doc_file_reader::ObjectUriBatchReader;
 #[cfg(feature = "queue-sources")]
 use super::queue_sources::coordinator::QueueCoordinator;
 use crate::actors::DocProcessor;
-use crate::source::{Source, SourceContext, SourceRuntime, TypedSourceFactory};
+use crate::source::{Source, SourceContext, SourceRuntime};
 
 enum FileSourceState {
     #[cfg(feature = "queue-sources")]
@@ -41,7 +41,6 @@ enum FileSourceState {
 pub struct FileSource {
     source_id: SourceId,
     state: FileSourceState,
-    source_type: SourceType,
 }
 
 impl fmt::Debug for FileSource {
@@ -84,7 +83,7 @@ impl Source for FileSource {
                 num_lines_processed,
             } => {
                 let batch_builder = batch_reader
-                    .read_batch(ctx.progress(), self.source_type)
+                    .read_batch(ctx.progress(), SourceType::File)
                     .await?;
                 *num_bytes_processed += batch_builder.num_bytes;
                 *num_lines_processed += batch_builder.docs.len() as u64;
@@ -138,19 +137,12 @@ impl Source for FileSource {
     }
 }
 
-pub struct FileSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for FileSourceFactory {
-    type Source = FileSource;
-    type Params = FileSourceParams;
-
-    async fn typed_create_source(
+impl FileSource {
+    pub(super) async fn try_new(
         source_runtime: SourceRuntime,
         params: FileSourceParams,
-    ) -> anyhow::Result<FileSource> {
-        let source_id = source_runtime.source_config.source_id.clone();
-        let source_type = source_runtime.source_config.source_type();
+    ) -> anyhow::Result<Self> {
+        let source_id = source_runtime.source_id().to_string();
         let state = match params {
             FileSourceParams::Filepath(file_uri) => {
                 let partition_id = PartitionId::from(file_uri.as_str());
@@ -187,23 +179,18 @@ impl TypedSourceFactory for FileSourceFactory {
             }
         };
 
-        Ok(FileSource {
-            state,
-            source_id,
-            source_type,
-        })
+        Ok(Self { state, source_id })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
     use std::str::FromStr;
 
     use bytes::Bytes;
     use quickwit_actors::{Command, Universe};
     use quickwit_common::uri::Uri;
-    use quickwit_config::{SourceConfig, SourceInputFormat, SourceParams};
+    use quickwit_config::{SourceConfig, SourceParams};
     use quickwit_metastore::checkpoint::{PartitionId, SourceCheckpointDelta};
     use quickwit_proto::types::{IndexUid, Position};
 
@@ -230,20 +217,13 @@ mod tests {
         } else {
             FileSourceParams::from_filepath("data/test_corpus.json").unwrap()
         };
-        let source_config = SourceConfig {
-            source_id: "test-file-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::File(params.clone()),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
+        let source_config = SourceConfig::for_test("test-file-source", SourceParams::File(params));
         let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        let file_source = FileSourceFactory::typed_create_source(source_runtime, params)
+        let file_source = SourceRuntimeBuilder::new(index_uid, source_config)
+            .build_source()
             .await
             .unwrap();
-        let file_source_actor = SourceActor::new(Box::new(file_source), doc_processor_mailbox);
+        let file_source_actor = SourceActor::new(file_source, doc_processor_mailbox);
         let (_file_source_mailbox, file_source_handle) =
             universe.spawn_builder().spawn(file_source_actor);
         let (actor_termination, counters) = file_source_handle.join().await;
@@ -279,21 +259,14 @@ mod tests {
         let (temp_file, temp_file_size) = generate_dummy_doc_file(gzip, lines).await;
         let filepath = temp_file.path().to_str().unwrap();
         let uri = Uri::from_str(filepath).unwrap();
-        let params = FileSourceParams::Filepath(uri.clone());
-        let source_config = SourceConfig {
-            source_id: "test-file-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::File(params.clone()),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
+        let source_config =
+            SourceConfig::for_test("test-file-source", SourceParams::file_from_uri(uri.clone()));
         let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        let file_source = FileSourceFactory::typed_create_source(source_runtime, params)
+        let file_source = SourceRuntimeBuilder::new(index_uid, source_config)
+            .build_source()
             .await
             .unwrap();
-        let file_source_actor = SourceActor::new(Box::new(file_source), doc_processor_mailbox);
+        let file_source_actor = SourceActor::new(file_source, doc_processor_mailbox);
         let (_file_source_mailbox, file_source_handle) =
             universe.spawn_builder().spawn(file_source_actor);
         let (actor_termination, counters) = file_source_handle.join().await;
@@ -341,16 +314,9 @@ mod tests {
         let temp_file = generate_index_doc_file(gzip, 100).await;
         let temp_file_path = temp_file.path().to_str().unwrap();
         let uri = Uri::from_str(temp_file_path).unwrap();
-        let params = FileSourceParams::Filepath(uri.clone());
-        let source_config = SourceConfig {
-            source_id: "test-file-source".to_string(),
-            num_pipelines: NonZeroUsize::MIN,
-            enabled: true,
-            source_params: SourceParams::File(params.clone()),
-            transform_config: None,
-            input_format: SourceInputFormat::Json,
-        };
         let partition_id = PartitionId::from(uri.as_str());
+        let source_config =
+            SourceConfig::for_test("test-file-source", SourceParams::file_from_uri(uri));
         let source_checkpoint_delta = SourceCheckpointDelta::from_partition_delta(
             partition_id,
             Position::Beginning,
@@ -359,15 +325,13 @@ mod tests {
         .unwrap();
 
         let index_uid = IndexUid::new_with_random_ulid("test-index");
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config)
+        let file_source = SourceRuntimeBuilder::new(index_uid, source_config)
             .with_mock_metastore(Some(source_checkpoint_delta))
             .with_queues_dir(temp_file_path)
-            .build();
-
-        let file_source = FileSourceFactory::typed_create_source(source_runtime, params)
+            .build_source()
             .await
             .unwrap();
-        let file_source_actor = SourceActor::new(Box::new(file_source), doc_processor_mailbox);
+        let file_source_actor = SourceActor::new(file_source, doc_processor_mailbox);
         let (_file_source_mailbox, file_source_handle) =
             universe.spawn_builder().spawn(file_source_actor);
         let (actor_termination, counters) = file_source_handle.join().await;
@@ -430,15 +394,14 @@ mod localstack_tests {
             }));
         let source_config = SourceConfig::for_test(
             "test-file-source-sqs-notifications",
-            SourceParams::File(source_params.clone()),
+            SourceParams::File(source_params),
         );
         let metastore = metastore_for_test();
         let index_id = append_random_suffix("test-sqs-index");
         let index_uid = setup_index(metastore.clone(), &index_id, &source_config, &[]).await;
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config)
+        let sqs_source = SourceRuntimeBuilder::new(index_uid, source_config)
             .with_metastore(metastore)
-            .build();
-        let sqs_source = FileSourceFactory::typed_create_source(source_runtime, source_params)
+            .build_source()
             .await
             .unwrap();
 
@@ -447,7 +410,7 @@ mod localstack_tests {
         let (doc_processor_mailbox, doc_processor_inbox) =
             universe.create_test_mailbox::<DocProcessor>();
         {
-            let actor = SourceActor::new(Box::new(sqs_source), doc_processor_mailbox.clone());
+            let actor = SourceActor::new(sqs_source, doc_processor_mailbox.clone());
             let (_mailbox, handle) = universe.spawn_builder().spawn(actor);
 
             // run the source actor for a while

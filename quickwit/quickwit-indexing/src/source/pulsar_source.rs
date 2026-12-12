@@ -37,26 +37,10 @@ use tracing::{debug, info, warn};
 
 use crate::actors::DocProcessor;
 use crate::source::{
-    BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext,
-    SourceRuntime, TypedSourceFactory,
+    BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext, SourceRuntime,
 };
 
 type PulsarConsumer = Consumer<PulsarMessage, TokioExecutor>;
-
-pub struct PulsarSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for PulsarSourceFactory {
-    type Source = PulsarSource;
-    type Params = PulsarSourceParams;
-
-    async fn typed_create_source(
-        source_runtime: SourceRuntime,
-        source_params: PulsarSourceParams,
-    ) -> anyhow::Result<Self::Source> {
-        PulsarSource::try_new(source_runtime, source_params).await
-    }
-}
 
 #[derive(Default, Debug)]
 pub struct PulsarSourceState {
@@ -458,7 +442,7 @@ mod pulsar_broker_tests {
     use crate::source::pulsar_source::{msg_id_from_position, msg_id_to_position};
     use crate::source::test_setup_helper::setup_index;
     use crate::source::tests::SourceRuntimeBuilder;
-    use crate::source::{RawDocBatch, SourceActor, SuggestTruncate, quickwit_supported_sources};
+    use crate::source::{RawDocBatch, SourceActor, SuggestTruncate};
 
     static PULSAR_URI: &str = "pulsar://localhost:6650";
     static PULSAR_ADMIN_URI: &str = "http://localhost:8081";
@@ -646,9 +630,9 @@ mod pulsar_broker_tests {
         source_config: SourceConfig,
         _start_checkpoint: SourceCheckpoint,
     ) -> anyhow::Result<(ActorHandle<SourceActor>, Inbox<DocProcessor>)> {
-        let source_loader = quickwit_supported_sources();
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        let source = source_loader.load_source(source_runtime).await?;
+        let source = SourceRuntimeBuilder::new(index_uid, source_config)
+            .build_source()
+            .await?;
         let (doc_processor_mailbox, doc_processor_inbox) = universe.create_test_mailbox();
         let source_actor = SourceActor::new(source, doc_processor_mailbox);
         let (_source_mailbox, source_handle) = universe.spawn_builder().spawn(source_actor);

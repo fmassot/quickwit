@@ -14,44 +14,22 @@
 
 //! # Sources
 //!
-//! Quickwit gets its data from so-called `Sources`.
+//! A [`SourceActor`] calls [`Source::emit_batches`] to send documents and checkpoint
+//! deltas to the document processor.
 //!
-//! The role of a source is to push message to an indexer mailbox.
-//! Implementers need to focus on the implementation of the [`Source`] trait
-//! and in particular its emit_batches method.
-//! In addition, they need to implement a source factory.
-//!
-//! The source trait will executed in an actor.
+//! To add a source, implement [`Source`] and handle its [`SourceParams`] variant in
+//! `source_factory.rs`. The indexing pipeline passes typed parameters and a fresh
+//! [`SourceRuntime`] on each start or restart. No separate registration is needed.
 //!
 //! # Checkpoints and exactly-once semantics
 //!
-//! Quickwit is designed to offer exactly-once semantics whenever possible using the following
-//! strategy, using checkpoints.
+//! A checkpoint maps each partition to its last indexed position. Sources must emit
+//! messages in position order within each partition, but can interleave partitions.
+//! For example, a file source tracks byte offsets per file, while a Kafka source tracks
+//! offsets per topic partition.
 //!
-//! Messages are split into partitions, and within a partition messages are totally ordered: they
-//! are marked by a unique position within this partition.
-//!
-//! Sources are required to emit messages in a way that respects this partial order.
-//! If two message belong 2 different partitions, they can be emitted in any order.
-//! If two message belong to the same partition, they  are required to be emitted in the order of
-//! their position.
-//!
-//! The set of documents processed by a source can then be expressed entirely as Checkpoint, that is
-//! simply a mapping `(PartitionId -> Position)`.
-//!
-//! This checkpoint is used in Quickwit to implement exactly-once semantics.
-//! When a new split is published, it is atomically published with an update of the last indexed
-//! checkpoint.
-//!
-//! If the indexing pipeline is restarted, the source will simply be recreated with that checkpoint.
-//!
-//! # Example sources
-//!
-//! Right now two sources are implemented in quickwit.
-//! - the file source: there partition here is a filepath, and the position is a byte-offset within
-//!   that file.
-//! - the kafka source: the partition id is a kafka topic partition id, and the position is a kafka
-//!   offset.
+//! Quickwit publishes splits and their checkpoint updates atomically. On restart,
+//! a replayable source resumes from the published checkpoint.
 mod doc_file_reader;
 mod file_source;
 #[cfg(feature = "gcp-pubsub")]
@@ -79,15 +57,15 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use bytesize::ByteSize;
-pub use file_source::{FileSource, FileSourceFactory};
+pub use file_source::FileSource;
 #[cfg(feature = "gcp-pubsub")]
-pub use gcp_pubsub_source::{GcpPubSubSource, GcpPubSubSourceFactory};
+pub use gcp_pubsub_source::GcpPubSubSource;
 #[cfg(feature = "kafka")]
-pub use kafka_source::{KafkaSource, KafkaSourceFactory};
+pub use kafka_source::KafkaSource;
 #[cfg(feature = "kinesis")]
-pub use kinesis::kinesis_source::{KinesisSource, KinesisSourceFactory};
+pub use kinesis::kinesis_source::KinesisSource;
 #[cfg(feature = "pulsar")]
-pub use pulsar_source::{PulsarSource, PulsarSourceFactory};
+pub use pulsar_source::PulsarSource;
 #[cfg(feature = "sqs")]
 pub use queue_sources::sqs_queue;
 use quickwit_actors::{Actor, ActorContext, ActorExitStatus, Handler, Mailbox};
@@ -115,18 +93,15 @@ use quickwit_proto::metastore::{
 use quickwit_proto::types::{IndexUid, NodeIdRef, PipelineUid, ShardId};
 use quickwit_storage::StorageResolver;
 use serde_json::Value as JsonValue;
-pub use source_factory::{SourceFactory, SourceLoader, TypedSourceFactory};
+pub(crate) use source_factory::load_source;
 use tokio::runtime::Handle;
 use tracing::error;
-pub use vec_source::{VecSource, VecSourceFactory};
-pub use void_source::{VoidSource, VoidSourceFactory};
+pub use vec_source::VecSource;
+pub use void_source::VoidSource;
 
 use self::doc_file_reader::dir_and_filename;
-use self::stdin_source::StdinSourceFactory;
 use crate::actors::DocProcessor;
 use crate::models::{RawDocBatch, SharedPublishToken};
-use crate::source::ingest::IngestSourceFactory;
-use crate::source::ingest_api_source::IngestApiSourceFactory;
 
 /// Number of bytes after which we cut a new batch.
 ///
@@ -155,11 +130,11 @@ static EMIT_BATCHES_TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
     }
 });
 
-/// Runtime configuration used during execution of a source actor.
+/// Runtime dependencies shared by source implementations. Each constructor receives
+/// its own typed parameters separately, without retaining the full source config.
 #[derive(Clone)]
 pub struct SourceRuntime {
     pub pipeline_id: IndexingPipelineId,
-    pub source_config: SourceConfig,
     pub metastore: MetastoreServiceClient,
     pub ingester_pool: IngesterPool,
     // Ingest API queues directory path.
@@ -429,29 +404,6 @@ impl Handler<AssignShards> for SourceActor {
     }
 }
 
-// TODO: Use `SourceType` instead of `&str``.
-pub fn quickwit_supported_sources() -> &'static SourceLoader {
-    static SOURCE_LOADER: LazyLock<SourceLoader> = LazyLock::new(|| {
-        let mut source_factory = SourceLoader::default();
-        source_factory.add_source(SourceType::File, FileSourceFactory);
-        #[cfg(feature = "gcp-pubsub")]
-        source_factory.add_source(SourceType::PubSub, GcpPubSubSourceFactory);
-        source_factory.add_source(SourceType::IngestV1, IngestApiSourceFactory);
-        source_factory.add_source(SourceType::IngestV2, IngestSourceFactory);
-        #[cfg(feature = "kafka")]
-        source_factory.add_source(SourceType::Kafka, KafkaSourceFactory);
-        #[cfg(feature = "kinesis")]
-        source_factory.add_source(SourceType::Kinesis, KinesisSourceFactory);
-        #[cfg(feature = "pulsar")]
-        source_factory.add_source(SourceType::Pulsar, PulsarSourceFactory);
-        source_factory.add_source(SourceType::Stdin, StdinSourceFactory);
-        source_factory.add_source(SourceType::Vec, VecSourceFactory);
-        source_factory.add_source(SourceType::Void, VoidSourceFactory);
-        source_factory
-    });
-    &SOURCE_LOADER
-}
-
 pub async fn check_source_connectivity(
     storage_resolver: &StorageResolver,
     source_config: &SourceConfig,
@@ -655,6 +607,11 @@ mod tests {
             }
         }
 
+        pub async fn build_source(self) -> anyhow::Result<Box<dyn Source>> {
+            let params = self.source_config.source_params.clone();
+            Ok(load_source(self.build(), params).await?)
+        }
+
         pub fn build(mut self) -> SourceRuntime {
             let metastore = self
                 .metastore_opt
@@ -675,7 +632,6 @@ mod tests {
                 metastore,
                 ingester_pool: IngesterPool::default(),
                 queues_dir_path,
-                source_config: self.source_config,
                 storage_resolver: StorageResolver::for_test(),
                 event_broker: EventBroker::default(),
                 indexing_setting: IndexingSettings::default(),

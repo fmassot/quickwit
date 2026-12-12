@@ -47,32 +47,10 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     Assignment, BATCH_NUM_BYTES_LIMIT, BatchBuilder, EMIT_BATCHES_TIMEOUT, Source, SourceContext,
-    SourceRuntime, TypedSourceFactory,
+    SourceRuntime,
 };
 use crate::actors::DocProcessor;
 use crate::models::{LocalShardPositionsUpdate, NewPublishLock, PublishLock, SharedPublishToken};
-
-pub struct IngestSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for IngestSourceFactory {
-    type Source = IngestSource;
-    type Params = ();
-
-    async fn typed_create_source(
-        source_runtime: SourceRuntime,
-        _params: Self::Params,
-    ) -> anyhow::Result<Self::Source> {
-        // Retry parameters for the fetch stream: retry indefinitely until the shard is complete or
-        // unassigned.
-        let retry_params = RetryParams {
-            max_attempts: usize::MAX,
-            base_delay: Duration::from_secs(5),
-            max_delay: Duration::from_mins(10),
-        };
-        IngestSource::try_new(source_runtime, retry_params).await
-    }
-}
 
 /// The [`ClientId`] is a unique identifier for a client of the ingest service and allows to
 /// distinguish which indexers are streaming documents from a shard. It is also used to form a
@@ -148,10 +126,17 @@ impl fmt::Debug for IngestSource {
 }
 
 impl IngestSource {
-    pub async fn try_new(
-        source_runtime: SourceRuntime,
-        retry_params: RetryParams,
-    ) -> anyhow::Result<IngestSource> {
+    pub(super) fn new(source_runtime: SourceRuntime) -> Self {
+        // Retry indefinitely until the shard is complete or unassigned.
+        let retry_params = RetryParams {
+            max_attempts: usize::MAX,
+            base_delay: Duration::from_secs(5),
+            max_delay: Duration::from_mins(10),
+        };
+        Self::with_retry_params(source_runtime, retry_params)
+    }
+
+    fn with_retry_params(source_runtime: SourceRuntime, retry_params: RetryParams) -> Self {
         let self_node_id: NodeId = source_runtime.node_id().to_owned();
         let client_id = ClientId::new(
             self_node_id.clone(),
@@ -161,8 +146,7 @@ impl IngestSource {
             },
             source_runtime.pipeline_uid(),
         );
-        let metastore = source_runtime.metastore.clone();
-        let ingester_pool = source_runtime.ingester_pool.clone();
+        let ingester_pool = source_runtime.ingester_pool;
         let assigned_shards = FnvHashMap::default();
         let fetch_stream =
             MultiFetchStream::new(client_id.to_string(), ingester_pool.clone(), retry_params);
@@ -170,18 +154,16 @@ impl IngestSource {
         // publish lock. The publish token is left empty until then: the first reset adopts the
         // indexing plan id carried by the assignment.
         let publish_lock = PublishLock::dead();
-        let publish_token = source_runtime.publish_token.clone();
-
-        Ok(IngestSource {
+        Self {
             client_id,
-            metastore,
+            metastore: source_runtime.metastore,
             ingester_pool,
             assigned_shards,
             fetch_stream,
             publish_lock,
-            publish_token,
-            event_broker: source_runtime.event_broker.clone(),
-        })
+            publish_token: source_runtime.publish_token,
+            event_broker: source_runtime.event_broker,
+        }
     }
 
     fn process_fetch_payload(
@@ -676,7 +658,7 @@ mod tests {
     use quickwit_common::ServiceStream;
     use quickwit_common::metrics::IN_FLIGHT_FETCH_STREAM;
     use quickwit_common::stream_utils::InFlightValue;
-    use quickwit_config::{IndexingSettings, SourceConfig, SourceParams};
+    use quickwit_config::IndexingSettings;
     use quickwit_ingest::IngesterPoolEntry;
     use quickwit_metastore::checkpoint::SourceCheckpointDelta;
     use quickwit_proto::indexing::IndexingPipelineId;
@@ -695,6 +677,28 @@ mod tests {
     use crate::models::RawDocBatch;
     use crate::source::SourceActor;
 
+    fn test_runtime(
+        metastore: MockMetastoreService,
+        ingester_pool: IngesterPool,
+        event_broker: EventBroker,
+    ) -> SourceRuntime {
+        SourceRuntime {
+            pipeline_id: IndexingPipelineId {
+                node_id: NodeId::from_str("test-node"),
+                index_uid: IndexUid::for_test("test-index", 0),
+                source_id: "test-source".to_string(),
+                pipeline_uid: PipelineUid::default(),
+            },
+            metastore: MetastoreServiceClient::from_mock(metastore),
+            ingester_pool,
+            queues_dir_path: PathBuf::from("./queues"),
+            storage_resolver: StorageResolver::for_test(),
+            event_broker,
+            indexing_setting: IndexingSettings::default(),
+            publish_token: SharedPublishToken::default(),
+        }
+    }
+
     // In this test, we simulate a source to which we sequentially assign the following set of
     // shards []
     // [1] (triggers a reset, and the creation of a publish lock)
@@ -702,13 +706,6 @@ mod tests {
     // [2,3] (which triggers a reset)
     #[tokio::test]
     async fn test_ingest_source_assign_shards() {
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
         let publish_token = "indexer/test-node/test-index:0/test-source/\
                              00000000000000000000000000/00000000000000000000000000";
 
@@ -952,21 +949,8 @@ mod tests {
 
         let event_broker = EventBroker::default();
 
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool: ingester_pool.clone(),
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker,
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let retry_params = RetryParams::no_retries();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let runtime = test_runtime(mock_metastore, ingester_pool.clone(), event_broker);
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::no_retries());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();
@@ -1094,13 +1078,6 @@ mod tests {
         // metastore, we observe the following:
         // - emission of a suggest truncate
         // - no stream request is emitted
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
         let publish_token = "indexer/test-node/test-index:0/test-source/\
                              00000000000000000000000000/00000000000000000000000000";
 
@@ -1186,21 +1163,8 @@ mod tests {
             })
             .forever();
 
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool: ingester_pool.clone(),
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker,
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let retry_params = RetryParams::for_test();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let runtime = test_runtime(mock_metastore, ingester_pool.clone(), event_broker);
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();
@@ -1246,13 +1210,6 @@ mod tests {
         // metastore, we observe the following:
         // - emission of a suggest truncate
         // - the stream request emitted does not include the EOF shards
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
         let publish_token = "indexer/test-node/test-index:0/test-source/\
                              00000000000000000000000000/00000000000000000000000000";
 
@@ -1358,21 +1315,8 @@ mod tests {
             })
             .forever();
 
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool: ingester_pool.clone(),
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker,
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let retry_params = RetryParams::for_test();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let runtime = test_runtime(mock_metastore, ingester_pool.clone(), event_broker);
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();
@@ -1422,23 +1366,12 @@ mod tests {
     #[tokio::test]
     async fn test_ingest_source_process_fetch_eof_forces_commit_on_last_shard() -> anyhow::Result<()>
     {
-        let source_runtime = SourceRuntime {
-            pipeline_id: IndexingPipelineId {
-                node_id: NodeId::from_str("test-node"),
-                index_uid: IndexUid::for_test("test-index", 0),
-                source_id: "test-source".to_string(),
-                pipeline_uid: PipelineUid::default(),
-            },
-            source_config: SourceConfig::for_test("test-source", SourceParams::Ingest),
-            metastore: MetastoreServiceClient::from_mock(MockMetastoreService::new()),
-            ingester_pool: IngesterPool::default(),
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker: EventBroker::default(),
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let mut source = IngestSource::try_new(source_runtime, RetryParams::for_test()).await?;
+        let runtime = test_runtime(
+            MockMetastoreService::new(),
+            IngesterPool::default(),
+            EventBroker::default(),
+        );
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
         for shard_id in 1..=2u64 {
             source.assigned_shards.insert(
                 ShardId::from(shard_id),
@@ -1486,32 +1419,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_ingest_source_emit_batches() {
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
-        let mock_metastore = MockMetastoreService::new();
         let ingester_pool = IngesterPool::default();
-        let event_broker = EventBroker::default();
-
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool: ingester_pool.clone(),
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker,
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let retry_params = RetryParams::for_test();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let runtime = test_runtime(
+            MockMetastoreService::new(),
+            ingester_pool.clone(),
+            EventBroker::default(),
+        );
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();
@@ -1717,13 +1631,6 @@ mod tests {
     async fn test_ingest_source_emit_batches_mrecord_v1() {
         use quickwit_ingest::MRecord;
 
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
         let mock_metastore = MockMetastoreService::new();
         let ingester_pool = IngesterPool::default();
         let event_broker = EventBroker::default();
@@ -1734,21 +1641,9 @@ mod tests {
         publish_token.store(Some(Arc::new(PublishToken::from(
             "01ARZ3NDEKTSV4RRFFQ69G5FAV-test-node".to_string(),
         ))));
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool: ingester_pool.clone(),
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker,
-            indexing_setting: IndexingSettings::default(),
-            publish_token,
-        };
-        let retry_params = RetryParams::for_test();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let mut runtime = test_runtime(mock_metastore, ingester_pool.clone(), event_broker);
+        runtime.publish_token = publish_token;
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();
@@ -1822,13 +1717,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_ingest_source_emit_batches_shard_not_found() {
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
         let publish_token = "indexer/test-node/test-index:0/test-source/\
                              00000000000000000000000000/00000000000000000000000000";
 
@@ -1878,21 +1766,8 @@ mod tests {
         ingester_pool.insert(NodeId::from_str("test-ingester-0"), ingester_0.clone());
 
         let event_broker = EventBroker::default();
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool,
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker,
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let retry_params = RetryParams::for_test();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let runtime = test_runtime(mock_metastore, ingester_pool, event_broker);
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();
@@ -1940,13 +1815,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_ingest_source_suggest_truncate() {
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
         let mock_metastore = MockMetastoreService::new();
 
         let ingester_pool = IngesterPool::default();
@@ -2009,21 +1877,8 @@ mod tests {
             })
             .forever();
 
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool: ingester_pool.clone(),
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker,
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let retry_params = RetryParams::for_test();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let runtime = test_runtime(mock_metastore, ingester_pool.clone(), event_broker);
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();
@@ -2112,13 +1967,6 @@ mod tests {
         // It is possible for the control plan to assign a shard to an indexer and delete it right
         // away. In that case, the ingester should just ignore the assigned shard, as
         // opposed to fail as the metastore does not let it `acquire` the shard.
-        let pipeline_id = IndexingPipelineId {
-            node_id: NodeId::from_str("test-node"),
-            index_uid: IndexUid::for_test("test-index", 0),
-            source_id: "test-source".to_string(),
-            pipeline_uid: PipelineUid::default(),
-        };
-        let source_config = SourceConfig::for_test("test-source", SourceParams::Ingest);
 
         let mut mock_metastore = MockMetastoreService::new();
         mock_metastore
@@ -2137,21 +1985,8 @@ mod tests {
         let ingester_pool = IngesterPool::default();
 
         let event_broker = EventBroker::default();
-        let source_runtime = SourceRuntime {
-            pipeline_id,
-            source_config,
-            metastore: MetastoreServiceClient::from_mock(mock_metastore),
-            ingester_pool,
-            queues_dir_path: PathBuf::from("./queues"),
-            storage_resolver: StorageResolver::for_test(),
-            event_broker: event_broker.clone(),
-            indexing_setting: IndexingSettings::default(),
-            publish_token: SharedPublishToken::default(),
-        };
-        let retry_params = RetryParams::for_test();
-        let mut source = IngestSource::try_new(source_runtime, retry_params)
-            .await
-            .unwrap();
+        let runtime = test_runtime(mock_metastore, ingester_pool, event_broker.clone());
+        let mut source = IngestSource::with_retry_params(runtime, RetryParams::for_test());
 
         let universe = Universe::with_accelerated_time();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox::<SourceActor>();

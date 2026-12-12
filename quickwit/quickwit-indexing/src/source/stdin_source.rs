@@ -23,7 +23,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::{BATCH_NUM_BYTES_LIMIT, BatchBuilder};
 use crate::actors::DocProcessor;
-use crate::source::{Source, SourceContext, SourceRuntime, TypedSourceFactory};
+use crate::source::{Source, SourceContext};
 
 pub struct StdinBatchReader {
     reader: BufReader<tokio::io::Stdin>,
@@ -107,21 +107,12 @@ impl Source for StdinSource {
     }
 }
 
-pub struct StdinSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for StdinSourceFactory {
-    type Source = StdinSource;
-    type Params = ();
-
-    async fn typed_create_source(
-        _source_runtime: SourceRuntime,
-        _params: (),
-    ) -> anyhow::Result<StdinSource> {
-        Ok(StdinSource {
+impl StdinSource {
+    pub(super) fn new() -> Self {
+        Self {
             reader: StdinBatchReader::new(),
             num_bytes_processed: 0,
             num_lines_processed: 0,
-        })
+        }
     }
 }

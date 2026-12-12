@@ -33,24 +33,9 @@ use tracing::{debug, info, warn};
 
 use super::{BATCH_NUM_BYTES_LIMIT, EMIT_BATCHES_TIMEOUT};
 use crate::actors::DocProcessor;
-use crate::source::{BatchBuilder, Source, SourceContext, SourceRuntime, TypedSourceFactory};
+use crate::source::{BatchBuilder, Source, SourceContext, SourceRuntime};
 
 const DEFAULT_MAX_MESSAGES_PER_PULL: i32 = 1_000;
-
-pub struct GcpPubSubSourceFactory;
-
-#[async_trait]
-impl TypedSourceFactory for GcpPubSubSourceFactory {
-    type Source = GcpPubSubSource;
-    type Params = PubSubSourceParams;
-
-    async fn typed_create_source(
-        source_runtime: SourceRuntime,
-        source_params: PubSubSourceParams,
-    ) -> anyhow::Result<Self::Source> {
-        GcpPubSubSource::try_new(source_runtime, source_params).await
-    }
-}
 
 #[derive(Default)]
 pub struct GcpPubSubSourceState {
@@ -294,8 +279,8 @@ mod gcp_pubsub_emulator_tests {
     use super::*;
     use crate::actors::DocProcessor;
     use crate::models::RawDocBatch;
+    use crate::source::SourceActor;
     use crate::source::tests::SourceRuntimeBuilder;
-    use crate::source::{SourceActor, quickwit_supported_sources};
 
     static GCP_TEST_PROJECT: &str = "quickwit-emulator";
 
@@ -370,7 +355,6 @@ mod gcp_pubsub_emulator_tests {
         let source_config = get_source_config(&subscription);
         let source_id = source_config.source_id.clone();
 
-        let source_loader = quickwit_supported_sources();
         let index_id: IndexId = append_random_suffix("test-gcp-pubsub-source--index");
         let index_uid = IndexUid::new_with_random_ulid(&index_id);
 
@@ -386,8 +370,10 @@ mod gcp_pubsub_emulator_tests {
         for awaiter in awaiters {
             awaiter.get().await.unwrap();
         }
-        let source_runtime = SourceRuntimeBuilder::new(index_uid, source_config).build();
-        let source = source_loader.load_source(source_runtime).await.unwrap();
+        let source = SourceRuntimeBuilder::new(index_uid, source_config)
+            .build_source()
+            .await
+            .unwrap();
 
         let (doc_processor_mailbox, doc_processor_inbox) =
             universe.create_test_mailbox::<DocProcessor>();

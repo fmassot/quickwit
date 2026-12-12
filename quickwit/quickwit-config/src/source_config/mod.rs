@@ -86,24 +86,6 @@ impl SourceConfig {
         transform_config.validate_vrl_script()
     }
 
-    // TODO: Remove after source factory refactor.
-    pub fn params(&self) -> JsonValue {
-        match &self.source_params {
-            SourceParams::File(params) => serde_json::to_value(params),
-            SourceParams::PubSub(params) => serde_json::to_value(params),
-            SourceParams::Ingest => serde_json::to_value(()),
-            SourceParams::IngestApi => serde_json::to_value(()),
-            SourceParams::IngestCli => serde_json::to_value(()),
-            SourceParams::Kafka(params) => serde_json::to_value(params),
-            SourceParams::Kinesis(params) => serde_json::to_value(params),
-            SourceParams::Pulsar(params) => serde_json::to_value(params),
-            SourceParams::Stdin => serde_json::to_value(()),
-            SourceParams::Vec(params) => serde_json::to_value(params),
-            SourceParams::Void(params) => serde_json::to_value(params),
-        }
-        .expect("`SourceParams` should be JSON serializable")
-    }
-
     /// Creates the default CLI source config. The CLI source ingests data from stdin.
     pub fn cli() -> Self {
         Self {
@@ -264,7 +246,7 @@ impl SourceParams {
         Self::Void(VoidSourceParams)
     }
 
-    fn source_type(&self) -> SourceType {
+    pub fn source_type(&self) -> SourceType {
         match self {
             SourceParams::File(_) => SourceType::File,
             SourceParams::Ingest => SourceType::IngestV2,
