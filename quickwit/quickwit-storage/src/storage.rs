@@ -130,6 +130,22 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
         buffer: &mut [u8],
     ) -> StorageResult<()>;
 
+    /// Allocates an aligned buffer for `range` from `cache` and populates it from storage.
+    ///
+    /// By default, allocates from `cache` (offloading large zero-filled allocations from the
+    /// non-blocking runtime) and delegates to [`Storage::get_slice_into`] so streaming object
+    /// stores write body chunks straight into the destination slice. Blocking file backends
+    /// (`LocalFileStorage`) override this to allocate and `pread` inside a single
+    /// `spawn_blocking` call without intermediate scratch buffers or async-thread copies.
+    async fn get_slice_for_cache(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        cache: &feuer::Cache,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        default_get_slice_for_cache(self, path, range, cache).await
+    }
+
     /// Opens a reader for a file byte range. Dropping it releases this reader, and shared
     /// storage reads stop when their last reader is dropped.
     ///
@@ -210,6 +226,31 @@ pub async fn default_get_slice_into<S: Storage + ?Sized>(
         )));
     }
     Ok(())
+}
+
+/// Threshold above which zeroed cache buffer allocation (`alloc_zeroed`) is offloaded from the
+/// non-blocking runtime so synchronous page zeroing does not stall async I/O workers.
+const SPAWN_BLOCKING_BUFFER_ALLOC_MIN_BYTES: usize = 256 * 1024;
+
+async fn default_get_slice_for_cache<S: Storage + ?Sized>(
+    storage: &S,
+    path: &Path,
+    range: Range<usize>,
+    cache: &feuer::Cache,
+) -> StorageResult<feuer::AlignedBuffer> {
+    let download_size = range.len();
+    let mut buffer = if download_size >= SPAWN_BLOCKING_BUFFER_ALLOC_MIN_BYTES {
+        let cache = cache.clone();
+        tokio::task::spawn_blocking(move || cache.allocate_buffer(download_size))
+            .await
+            .map_err(|_| {
+                StorageErrorKind::Internal.with_error(anyhow::anyhow!("buffer allocation panicked"))
+            })??
+    } else {
+        cache.allocate_buffer(download_size)?
+    };
+    storage.get_slice_into(path, range, buffer.as_mut()).await?;
+    Ok(buffer)
 }
 
 async fn default_copy_to_file<S: Storage + ?Sized>(

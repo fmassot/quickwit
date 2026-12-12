@@ -161,6 +161,29 @@ fn delete_all_dirs_if_empty<'a>(
     .boxed()
 }
 
+/// Reads `destination.len()` bytes starting at `start_offset` from `file` using a single
+/// positional read (`pread`) on Unix so we avoid an extra `lseek` syscall.
+fn read_exact_from_file_offset(
+    file: std::fs::File,
+    start_offset: u64,
+    destination: &mut [u8],
+) -> std::io::Result<()> {
+    let _in_flight_guards = object_storage_get_slice_in_flight_guards(destination.len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(destination, start_offset)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek};
+        let mut file = file;
+        file.seek(SeekFrom::Start(start_offset))?;
+        file.read_exact(destination)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Storage for LocalFileStorage {
     async fn check_connectivity(&self) -> anyhow::Result<()> {
@@ -214,20 +237,22 @@ impl Storage for LocalFileStorage {
 
     #[tracing::instrument(name = "storage.local_file.get_slice", skip(self), level = "debug")]
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
+        if range.is_empty() {
+            return Ok(OwnedBytes::empty());
+        }
         let full_path = self.full_path(path)?;
         tokio::task::spawn_blocking(move || {
-            use std::io::{Read, Seek};
-            // we run these io in a spawn_blocking so there is no scheduling delay between each
-            // step, as there would be if using tokio async File.
-            let mut file = std::fs::File::open(full_path)?;
-            file.seek(SeekFrom::Start(range.start as u64))?;
-            let _in_flight_guards = object_storage_get_slice_in_flight_guards(range.len());
+            // Run file I/O in a single `spawn_blocking` call to avoid multi-step scheduling
+            // delays across Tokio's async File adapter.
+            let file = std::fs::File::open(full_path)?;
             let mut content_bytes: Vec<u8> = Vec::with_capacity(range.len());
+            // SAFETY: `read_exact_from_file_offset` initializes all `range.len()` bytes or
+            // returns an error before `content_bytes` can be observed.
             #[allow(clippy::uninit_vec)]
             unsafe {
                 content_bytes.set_len(range.len());
             }
-            file.read_exact(&mut content_bytes)?;
+            read_exact_from_file_offset(file, range.start as u64, &mut content_bytes)?;
             Ok(OwnedBytes::new(content_bytes))
         })
         .await
@@ -242,11 +267,49 @@ impl Storage for LocalFileStorage {
         range: Range<usize>,
         buffer: &mut [u8],
     ) -> StorageResult<()> {
+        if buffer.len() != range.len() {
+            return Err(StorageErrorKind::Internal.with_error(anyhow::anyhow!(
+                "destination buffer length ({}) does not match requested range length ({})",
+                buffer.len(),
+                range.len(),
+            )));
+        }
         if buffer.is_empty() {
             return Ok(());
         }
-        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.len());
-        crate::default_get_slice_into(self, path, range, buffer).await
+        let bytes = self.get_slice(path, range).await?;
+        buffer.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    #[tracing::instrument(
+        name = "storage.local_file.get_slice_for_cache",
+        skip(self, cache),
+        level = "debug"
+    )]
+    async fn get_slice_for_cache(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        cache: &feuer::Cache,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        if range.is_empty() {
+            return Ok(cache.allocate_buffer(0)?);
+        }
+        let full_path = self.full_path(path)?;
+        let cache = cache.clone();
+        tokio::task::spawn_blocking(move || {
+            // Open before allocating so missing files fail without zero-filling a large buffer,
+            // then allocate and pread directly into the cache's aligned buffer on this worker.
+            let file = std::fs::File::open(full_path)?;
+            let mut buffer = cache.allocate_buffer(range.len())?;
+            read_exact_from_file_offset(file, range.start as u64, buffer.as_mut())?;
+            Ok(buffer)
+        })
+        .await
+        .map_err(|_| {
+            StorageErrorKind::Internal.with_error(anyhow::anyhow!("reading file panicked"))
+        })?
     }
 
     #[tracing::instrument(
@@ -508,6 +571,55 @@ mod tests {
         delete_all_dirs_if_empty(&path_root.join("home/foo"), Path::new("bar")).await?;
         assert_eq!(path_root.join("home/foo").try_exists().unwrap(), true);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_file_storage_get_slice_for_cache() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let uri = Uri::from_str(&format!("{}", temp_dir.path().display())).unwrap();
+        let local_file_storage = LocalFileStorage::from_uri(&uri)?;
+        local_file_storage
+            .put(
+                Path::new("split.bin"),
+                Box::new(b"0123456789abcdef".to_vec()),
+            )
+            .await?;
+
+        let cache = feuer::Cache::builder()
+            .memory_capacity(1024 * 1024)
+            .open()?;
+        let empty_buffer = local_file_storage
+            .get_slice_for_cache(Path::new("missing.bin"), 4..4, &cache)
+            .await?;
+        assert!(empty_buffer.as_ref().is_empty());
+
+        let missing_err = local_file_storage
+            .get_slice_for_cache(Path::new("missing.bin"), 0..4, &cache)
+            .await
+            .err()
+            .expect("missing file should fail");
+        assert_eq!(missing_err.kind(), StorageErrorKind::NotFound);
+
+        let aligned_buffer = local_file_storage
+            .get_slice_for_cache(Path::new("split.bin"), 4..12, &cache)
+            .await?;
+        assert_eq!(aligned_buffer.as_ref().as_ptr() as usize % 4096, 0);
+        assert_eq!(aligned_buffer.as_ref(), b"456789ab");
+
+        let cached_storage =
+            crate::wrap_storage_with_storage_cache(cache, Arc::new(local_file_storage));
+        let first_slice = cached_storage
+            .get_slice(Path::new("split.bin"), 2..10)
+            .await?;
+        let second_slice = cached_storage
+            .get_slice(Path::new("split.bin"), 2..10)
+            .await?;
+        assert_eq!(first_slice.as_slice(), b"23456789");
+        assert_eq!(
+            first_slice.as_slice().as_ptr(),
+            second_slice.as_slice().as_ptr()
+        );
         Ok(())
     }
 }

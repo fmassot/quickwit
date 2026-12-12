@@ -158,6 +158,25 @@ impl Storage for TimeoutAndRetryStorage {
         .await
     }
 
+    async fn get_slice_for_cache(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        cache: &feuer::Cache,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        // Each retry allocates a fresh buffer so a timed-out blocking read can never race
+        // with a subsequent retry.
+        let mut cache = cache.clone();
+        self.retry_with_timeout(
+            path,
+            range.len(),
+            range.len(),
+            &mut cache,
+            |storage, path, cache| storage.get_slice_for_cache(path, range.clone(), cache),
+        )
+        .await
+    }
+
     async fn get_slice_stream(
         &self,
         path: &Path,

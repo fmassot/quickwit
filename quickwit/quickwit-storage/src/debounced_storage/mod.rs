@@ -108,6 +108,18 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
         self.underlying.get_slice_into(path, range, buffer).await
     }
 
+    async fn get_slice_for_cache(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        cache: &feuer::Cache,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        // FeuerStorage already coalesces concurrent misses for the same key.
+        self.underlying
+            .get_slice_for_cache(path, range, cache)
+            .await
+    }
+
     async fn get_slice_stream(
         &self,
         path: &Path,

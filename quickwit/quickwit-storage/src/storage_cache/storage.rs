@@ -113,11 +113,7 @@ impl Storage for FeuerStorage {
                 move || async move {
                     // Ordinary misses have no fallthrough permit.
                     let _permit = permit_slot.lock().unwrap().take();
-                    let mut buffer = cache.allocate_buffer(download_size)?;
-                    storage
-                        .get_slice_into(&path, byte_range, buffer.as_mut())
-                        .await?;
-                    Ok(buffer)
+                    storage.get_slice_for_cache(&path, byte_range, &cache).await
                 },
             )
             .await
@@ -207,11 +203,12 @@ mod tests {
             .expect_uri()
             .return_const(Uri::for_test("ram:///bucket"));
         backend
-            .expect_get_slice_into()
+            .expect_get_slice_for_cache()
             .times(1)
-            .returning(|_, range, buffer| {
-                buffer.copy_from_slice(&b"hello world"[range]);
-                Ok(())
+            .returning(|_, range, cache| {
+                let mut buffer = cache.allocate_buffer(range.len())?;
+                buffer.as_mut().copy_from_slice(&b"hello world"[range]);
+                Ok(buffer)
             });
         backend
             .expect_get_slice_stream()

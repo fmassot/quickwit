@@ -543,6 +543,21 @@ impl Storage for BundleStorage {
             .await
     }
 
+    async fn get_slice_for_cache(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        cache: &feuer::Cache,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        if range.is_empty() {
+            return Ok(cache.allocate_buffer(0)?);
+        }
+        let bundle_range = self.bundle_range(path, range)?;
+        self.storage
+            .get_slice_for_cache(&self.bundle_filepath, bundle_range, cache)
+            .await
+    }
+
     async fn get_slice_stream(
         &self,
         path: &Path,

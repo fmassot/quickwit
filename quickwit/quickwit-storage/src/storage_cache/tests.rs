@@ -103,18 +103,19 @@ async fn test_download_errors_are_forwarded_and_retried() {
         .return_const(Uri::for_test("ram://splits"));
     let mut attempts = 0;
     lower
-        .expect_get_slice_into()
+        .expect_get_slice_for_cache()
         .times(2)
-        .returning(move |path, range, buffer| {
+        .returning(move |path, range, cache| {
             assert_eq!(path, Path::new(SPLIT_PATH));
             assert_eq!(range, 1..4);
-            assert_eq!(buffer.len(), 3);
+            let mut buffer = cache.allocate_buffer(range.len())?;
+            assert_eq!(buffer.as_ref().len(), 3);
             attempts += 1;
             if attempts == 1 {
                 return Err(StorageErrorKind::NotFound.with_error(anyhow::anyhow!("missing split")));
             }
-            buffer.copy_from_slice(b"bcd");
-            Ok(())
+            buffer.as_mut().copy_from_slice(b"bcd");
+            Ok(buffer)
         });
     let storage = wrap_storage_with_storage_cache(memory_cache().await, Arc::new(lower));
     let error = storage
@@ -198,14 +199,15 @@ async fn test_object_keys_do_not_alias() {
             ("b.split", b"ijkl".as_slice()),
         ] {
             lower
-                .expect_get_slice_into()
+                .expect_get_slice_for_cache()
                 .withf(move |actual_path, range, _| {
                     actual_path == Path::new(path) && range == &(0..4)
                 })
                 .times(1)
-                .returning(move |_, _, buffer| {
-                    buffer.copy_from_slice(payload);
-                    Ok(())
+                .returning(move |_, range, cache| {
+                    let mut buffer = cache.allocate_buffer(range.len())?;
+                    buffer.as_mut().copy_from_slice(payload);
+                    Ok(buffer)
                 });
         }
         let storage = wrap_storage_with_storage_cache(cache.clone(), Arc::new(lower));
