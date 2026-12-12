@@ -51,7 +51,9 @@ pub(crate) struct DebouncedStorage<T> {
     // lifetime associated.
     underlying: Arc<T>,
     slice_debouncer: AsyncDebouncer,
-    stream_debouncer: StreamDebouncer,
+    // `None` for local filesystem storage where OS page cache already shares reads without
+    // paying a 5 ms stream-coalescing delay before opening each file range.
+    stream_debouncer: Option<StreamDebouncer>,
 }
 
 impl<T> fmt::Debug for DebouncedStorage<T> {
@@ -65,7 +67,15 @@ impl<T: Storage> DebouncedStorage<T> {
         Self {
             underlying: Arc::new(underlying),
             slice_debouncer: AsyncDebouncer::default(),
-            stream_debouncer: StreamDebouncer::default(),
+            stream_debouncer: Some(StreamDebouncer::default()),
+        }
+    }
+
+    pub(crate) fn without_stream_debouncing(underlying: T) -> Self {
+        Self {
+            underlying: Arc::new(underlying),
+            slice_debouncer: AsyncDebouncer::default(),
+            stream_debouncer: None,
         }
     }
 }
@@ -125,9 +135,13 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
         path: &Path,
         range: Range<usize>,
     ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
-        self.stream_debouncer
-            .get_slice_stream(self.underlying.clone(), path, range)
-            .await
+        if let Some(stream_debouncer) = &self.stream_debouncer {
+            stream_debouncer
+                .get_slice_stream(self.underlying.clone(), path, range)
+                .await
+        } else {
+            self.underlying.get_slice_stream(path, range).await
+        }
     }
 
     async fn delete(&self, path: &Path) -> StorageResult<()> {
@@ -186,5 +200,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&buffer, b"abc");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_without_stream_debouncing_opens_immediately() {
+        use tokio::io::AsyncReadExt;
+
+        let start = tokio::time::Instant::now();
+        let mut backend = crate::MockStorage::new();
+        backend
+            .expect_get_slice_stream()
+            .times(1)
+            .returning(move |path, range| {
+                assert_eq!(tokio::time::Instant::now(), start);
+                assert_eq!(path, Path::new("object"));
+                assert_eq!(range, 1..4);
+                Ok(Box::new(std::io::Cursor::new(b"bcd".to_vec())))
+            });
+        let storage = DebouncedStorage::without_stream_debouncing(backend);
+        let mut reader = storage
+            .get_slice_stream(Path::new("object"), 1..4)
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).await.unwrap();
+        assert_eq!(output, b"bcd");
+        assert_eq!(tokio::time::Instant::now(), start);
     }
 }
