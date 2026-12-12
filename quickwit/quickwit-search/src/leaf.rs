@@ -42,10 +42,11 @@ use quickwit_proto::search::{
 use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
     BoolQuery, CacheNode, HitSet, MarkAutomatonCacheMisses, PredicateCache, PredicateCacheInjector,
-    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery, TermQuery,
-    get_or_compile_cached_fst_regex, wrap_automaton_predicates,
+    QueryAst, QueryAstTransformer, QueryAstVisitorMut, RangeQuery, get_or_compile_cached_fst_regex,
+    wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
+use quickwit_query::{InterpretUserInput, JsonLiteral};
 use quickwit_storage::{
     BundleStorage, ByteRangeCache, CountingStorage, OwnedBytes, SearchSplitCache, Storage,
     StorageResolver, TimeoutAndRetryStorage, wrap_storage_with_storage_cache,
@@ -1252,53 +1253,35 @@ fn visit_aggregation_mut(
     modified_something
 }
 
-// returns the max of left and right, that isn't unbounded. Useful for making
-// the intersection of lower bound of ranges
-fn max_bound<T: Ord + Copy>(left: Bound<T>, right: Bound<T>) -> Bound<T> {
+/// Intersect two lower bounds. At the same timestamp, exclusion is stricter.
+fn max_lower_bound(left: Bound<DateTime>, right: Bound<DateTime>) -> Bound<DateTime> {
     use Bound::*;
     match (left, right) {
-        (Unbounded, right) => right,
-        (left, Unbounded) => left,
+        (Unbounded, bound) | (bound, Unbounded) => bound,
         (Included(left), Included(right)) => Included(left.max(right)),
         (Excluded(left), Excluded(right)) => Excluded(left.max(right)),
-        (excluded_total @ Excluded(excluded), included_total @ Included(included)) => {
-            if included > excluded {
-                included_total
+        (Included(incl), Excluded(excl)) | (Excluded(excl), Included(incl)) => {
+            if incl > excl {
+                Included(incl)
             } else {
-                excluded_total
-            }
-        }
-        (included_total @ Included(included), excluded_total @ Excluded(excluded)) => {
-            if included > excluded {
-                included_total
-            } else {
-                excluded_total
+                Excluded(excl)
             }
         }
     }
 }
 
-// returns the min of left and right, that isn't unbounded. Useful for making
-// the intersection of upper bound of ranges
-fn min_bound<T: Ord + Copy>(left: Bound<T>, right: Bound<T>) -> Bound<T> {
+/// Intersect two upper bounds. At the same timestamp, exclusion is stricter.
+fn min_upper_bound(left: Bound<DateTime>, right: Bound<DateTime>) -> Bound<DateTime> {
     use Bound::*;
     match (left, right) {
-        (Unbounded, right) => right,
-        (left, Unbounded) => left,
+        (Unbounded, bound) | (bound, Unbounded) => bound,
         (Included(left), Included(right)) => Included(left.min(right)),
         (Excluded(left), Excluded(right)) => Excluded(left.min(right)),
-        (excluded_total @ Excluded(excluded), included_total @ Included(included)) => {
-            if included < excluded {
-                included_total
+        (Included(incl), Excluded(excl)) | (Excluded(excl), Included(incl)) => {
+            if incl < excl {
+                Included(incl)
             } else {
-                excluded_total
-            }
-        }
-        (included_total @ Included(included), excluded_total @ Excluded(excluded)) => {
-            if included < excluded {
-                included_total
-            } else {
-                excluded_total
+                Excluded(excl)
             }
         }
     }
@@ -1339,29 +1322,14 @@ fn normalize_timestamp_range(
         visitor.start_timestamp != Bound::Unbounded || visitor.end_timestamp != Bound::Unbounded;
 
     // Overflowing split bounds cannot prove a timestamp filter redundant.
-    let final_start_timestamp = match (
-        visitor.start_timestamp,
-        split
-            .timestamp_start
-            .and_then(|timestamp| timestamp.checked_mul(1_000_000_000))
-            .map(DateTime::from_timestamp_nanos),
-    ) {
-        (Bound::Included(query_ts), Some(split_ts)) => {
-            if query_ts > split_ts {
-                Bound::Included(query_ts)
-            } else {
-                Bound::Unbounded
-            }
-        }
-        (Bound::Excluded(query_ts), Some(split_ts)) => {
-            if query_ts >= split_ts {
-                Bound::Excluded(query_ts)
-            } else {
-                Bound::Unbounded
-            }
-        }
-        (Bound::Unbounded, Some(_)) => Bound::Unbounded,
-        (query_bound, None) => query_bound,
+    let split_start = split
+        .timestamp_start
+        .and_then(|timestamp| timestamp.checked_mul(1_000_000_000))
+        .map(DateTime::from_timestamp_nanos);
+    let final_start_timestamp = match (visitor.start_timestamp, split_start) {
+        (Bound::Included(start), Some(min)) if start <= min => Bound::Unbounded,
+        (Bound::Excluded(start), Some(min)) if start < min => Bound::Unbounded,
+        (bound, _) => bound,
     };
     // Add one second to turn the inclusive metadata end into an exclusive bound.
     let split_end_exclusive = split
@@ -1370,18 +1338,10 @@ fn normalize_timestamp_range(
         .and_then(|timestamp| timestamp.checked_mul(1_000_000_000))
         .map(DateTime::from_timestamp_nanos);
     let final_end_timestamp = match (visitor.end_timestamp, split_end_exclusive) {
-        (
-            query_bound @ (Bound::Included(query_ts) | Bound::Excluded(query_ts)),
-            Some(split_end_exclusive),
-        ) => {
-            if query_ts < split_end_exclusive {
-                query_bound
-            } else {
-                Bound::Unbounded
-            }
+        (Bound::Included(end) | Bound::Excluded(end), Some(limit)) if end >= limit => {
+            Bound::Unbounded
         }
-        (Bound::Unbounded, Some(_)) => Bound::Unbounded,
-        (query_bound, None) => query_bound,
+        (bound, _) => bound,
     };
     if is_time_bounded && !matches!(&new_ast, QueryAst::MatchAll | QueryAst::MatchNone) {
         new_ast = BoolQuery {
@@ -1430,7 +1390,7 @@ fn normalize_timestamp_range(
     final_start_timestamp == Bound::Unbounded && final_end_timestamp == Bound::Unbounded
 }
 
-/// Remove all `must` and `filter timestamp ranges, and summarize them
+/// Remove timestamp ranges from `must` and `filter` and intersect them with the request bounds.
 #[derive(Debug, Clone)]
 struct RemoveTimestampRange<'a> {
     timestamp_field: &'a str,
@@ -1438,42 +1398,17 @@ struct RemoveTimestampRange<'a> {
     end_timestamp: Bound<DateTime>,
 }
 
-impl RemoveTimestampRange<'_> {
-    fn update_start_timestamp(
-        &mut self,
-        lower_bound: &quickwit_query::JsonLiteral,
-        included: bool,
-    ) {
-        use quickwit_query::InterpretUserInput;
-        let Some(lower_bound) = DateTime::interpret_json(lower_bound) else {
-            // we shouldn't be able to get here, we would have errored much earlier in root search
-            warn!("unparsable time bound in leaf search: {lower_bound:?}");
-            return;
-        };
-        let bound = if included {
-            Bound::Included(lower_bound)
-        } else {
-            Bound::Excluded(lower_bound)
-        };
-
-        self.start_timestamp = max_bound(self.start_timestamp, bound);
-    }
-
-    fn update_end_timestamp(&mut self, upper_bound: &quickwit_query::JsonLiteral, included: bool) {
-        use quickwit_query::InterpretUserInput;
-        let Some(upper_bound) = DateTime::interpret_json(upper_bound) else {
-            // we shouldn't be able to get here, we would have errored much earlier in root search
-            warn!("unparsable time bound in leaf search: {upper_bound:?}");
-            return;
-        };
-        let bound = if included {
-            Bound::Included(upper_bound)
-        } else {
-            Bound::Excluded(upper_bound)
-        };
-
-        self.end_timestamp = min_bound(self.end_timestamp, bound);
-    }
+fn parse_timestamp_bound(bound: Bound<JsonLiteral>) -> Bound<DateTime> {
+    let literal = match &bound {
+        Bound::Included(value) | Bound::Excluded(value) => value,
+        Bound::Unbounded => return Bound::Unbounded,
+    };
+    let Some(timestamp) = DateTime::interpret_json(literal) else {
+        // Root search should already have validated the timestamp.
+        warn!("unparsable time bound in leaf search: {literal:?}");
+        return Bound::Unbounded;
+    };
+    bound.map(|_| timestamp)
 }
 
 impl QueryAstTransformer for RemoveTimestampRange<'_> {
@@ -1517,37 +1452,14 @@ impl QueryAstTransformer for RemoveTimestampRange<'_> {
     }
 
     fn transform_range(&mut self, range_query: RangeQuery) -> Result<Option<QueryAst>, Self::Err> {
-        if range_query.field == self.timestamp_field {
-            match range_query.lower_bound {
-                Bound::Included(lower_bound) => {
-                    self.update_start_timestamp(&lower_bound, true);
-                }
-                Bound::Excluded(lower_bound) => {
-                    self.update_start_timestamp(&lower_bound, false);
-                }
-                Bound::Unbounded => (),
-            };
-
-            match range_query.upper_bound {
-                Bound::Included(upper_bound) => {
-                    self.update_end_timestamp(&upper_bound, true);
-                }
-                Bound::Excluded(upper_bound) => {
-                    self.update_end_timestamp(&upper_bound, false);
-                }
-                Bound::Unbounded => (),
-            };
-
-            Ok(Some(QueryAst::MatchAll))
-        } else {
-            Ok(Some(range_query.into()))
+        if range_query.field != self.timestamp_field {
+            return Ok(Some(range_query.into()));
         }
-    }
-
-    fn transform_term(&mut self, term_query: TermQuery) -> Result<Option<QueryAst>, Self::Err> {
-        // TODO we could remove query bounds, this point query surely is more precise, and it
-        // doesn't require loading a fastfield
-        Ok(Some(QueryAst::Term(term_query)))
+        let lower = parse_timestamp_bound(range_query.lower_bound);
+        let upper = parse_timestamp_bound(range_query.upper_bound);
+        self.start_timestamp = max_lower_bound(self.start_timestamp, lower);
+        self.end_timestamp = min_upper_bound(self.end_timestamp, upper);
+        Ok(Some(QueryAst::MatchAll))
     }
 }
 
@@ -2878,6 +2790,36 @@ mod tests {
                 upper_bound: Bound::Excluded((time3 * S_TO_NS).into()),
             }),
         );
+    }
+
+    #[test]
+    fn test_equal_timestamp_bounds_prefer_exclusion_in_either_order() {
+        let start = 1_700_001_000i64;
+        let end = 1_700_002_000i64;
+        let inclusive = timestamp_range(Bound::Included(start), Bound::Included(end));
+        let exclusive = timestamp_range(Bound::Excluded(start), Bound::Excluded(end));
+        for (must, filter) in [
+            (inclusive.clone(), exclusive.clone()),
+            (exclusive, inclusive),
+        ] {
+            let query = QueryAst::from(BoolQuery {
+                must: vec![must],
+                filter: vec![filter],
+                ..Default::default()
+            });
+            assert_normalized_timestamp_range(
+                SearchRequest {
+                    query_ast: serde_json::to_string(&query).unwrap(),
+                    ..Default::default()
+                },
+                &SplitIdAndFooterOffsets::default(),
+                Some(RangeQuery {
+                    field: "timestamp".to_string(),
+                    lower_bound: Bound::Excluded((start * 1_000_000_000).into()),
+                    upper_bound: Bound::Excluded((end * 1_000_000_000).into()),
+                }),
+            );
+        }
     }
 
     #[test]
