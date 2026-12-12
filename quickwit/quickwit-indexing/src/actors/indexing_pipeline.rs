@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use quickwit_actors::{
     Actor, ActorContext, ActorExitStatus, ActorHandle, HEARTBEAT, Handler, Health, Mailbox,
-    QueueCapacity, Supervisable,
+    QueueCapacity,
 };
 use quickwit_common::metrics::index_label;
 use quickwit_common::pubsub::EventBroker;
@@ -37,6 +37,7 @@ use quickwit_storage::{Storage, StorageResolver};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, instrument, warn};
 
+use super::pipeline_health::PipelineHealth;
 use super::{DocProcessor, IndexSerializer, Indexer, MergePlanner, Packager};
 use crate::SplitsUpdateMailbox;
 use crate::actors::sequencer::Sequencer;
@@ -95,17 +96,6 @@ struct IndexingPipelineHandles {
     sequencer: ActorHandle<Sequencer<Publisher>>,
     publisher: ActorHandle<Publisher>,
     next_check_for_progress: Instant,
-}
-
-impl IndexingPipelineHandles {
-    fn should_check_for_progress(&mut self) -> bool {
-        let now = Instant::now();
-        let check_for_progress = now > self.next_check_for_progress;
-        if check_for_progress {
-            self.next_check_for_progress = now + *HEARTBEAT;
-        }
-        check_for_progress
-    }
 }
 
 pub struct IndexingPipeline {
@@ -179,77 +169,6 @@ impl IndexingPipeline {
         }
     }
 
-    fn supervisables(&self) -> Vec<&dyn Supervisable> {
-        match &self.handles_opt {
-            Some(handles) => {
-                vec![
-                    &handles.source_handle,
-                    &handles.doc_processor,
-                    &handles.indexer,
-                    &handles.index_serializer,
-                    &handles.packager,
-                    &handles.uploader,
-                    &handles.sequencer,
-                    &handles.publisher,
-                ]
-            }
-            None => Vec::new(),
-        }
-    }
-
-    /// Performs healthcheck on all of the actors in the pipeline,
-    /// and consolidates the result.
-    fn healthcheck(&self, check_for_progress: bool) -> Health {
-        let mut healthy_actors: Vec<&str> = Default::default();
-        let mut failure_or_unhealthy_actors: Vec<&str> = Default::default();
-        let mut success_actors: Vec<&str> = Default::default();
-        for supervisable in self.supervisables() {
-            match supervisable.check_health(check_for_progress) {
-                Health::Healthy => {
-                    // At least one other actor is running.
-                    healthy_actors.push(supervisable.name());
-                }
-                Health::FailureOrUnhealthy => {
-                    failure_or_unhealthy_actors.push(supervisable.name());
-                }
-                Health::Success => {
-                    success_actors.push(supervisable.name());
-                }
-            }
-        }
-
-        if !failure_or_unhealthy_actors.is_empty() {
-            debug!(
-                pipeline_id=?self.params.pipeline_id,
-                generation=self.generation(),
-                healthy_actors=?healthy_actors,
-                failed_or_unhealthy_actors=?failure_or_unhealthy_actors,
-                success_actors=?success_actors,
-                "indexing pipeline failure"
-            );
-            return Health::FailureOrUnhealthy;
-        }
-        if healthy_actors.is_empty() {
-            // All the actors finished successfully.
-            info!(
-                pipeline_id=?self.params.pipeline_id,
-                generation=self.generation(),
-                "Indexing pipeline success."
-            );
-            return Health::Success;
-        }
-        // No error at this point and there are still some actors running.
-        debug!(
-            pipeline_id=?self.params.pipeline_id,
-            generation=self.generation(),
-            healthy_actors=?healthy_actors,
-            failed_or_unhealthy_actors=?failure_or_unhealthy_actors,
-            success_actors=?success_actors,
-            "Indexing pipeline running."
-        );
-        Health::Healthy
-    }
-
     fn generation(&self) -> usize {
         self.statistics.generation
     }
@@ -286,19 +205,52 @@ impl IndexingPipeline {
         &mut self,
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
-        let check_for_progress = match &mut self.handles_opt {
-            Some(handles) => handles.should_check_for_progress(),
-            None => return Ok(()),
+        let Some(handles) = &mut self.handles_opt else {
+            return Ok(());
         };
-        let health = self.healthcheck(check_for_progress);
-        match health {
-            Health::Healthy => {}
+        let report = PipelineHealth::check(
+            &mut handles.next_check_for_progress,
+            &[
+                &handles.source_handle,
+                &handles.doc_processor,
+                &handles.indexer,
+                &handles.index_serializer,
+                &handles.packager,
+                &handles.uploader,
+                &handles.sequencer,
+                &handles.publisher,
+            ],
+        );
+        match report.status() {
+            Health::Healthy => {
+                debug!(
+                    pipeline_id=?self.params.pipeline_id,
+                    generation=self.statistics.generation,
+                    healthy_actors=?report.healthy,
+                    failed_or_unhealthy_actors=?report.failed,
+                    success_actors=?report.succeeded,
+                    "Indexing pipeline running."
+                );
+            }
             Health::FailureOrUnhealthy => {
+                debug!(
+                    pipeline_id=?self.params.pipeline_id,
+                    generation=self.statistics.generation,
+                    healthy_actors=?report.healthy,
+                    failed_or_unhealthy_actors=?report.failed,
+                    success_actors=?report.succeeded,
+                    "indexing pipeline failure"
+                );
                 self.terminate().await;
                 let first_retry_delay = wait_duration_before_retry(0);
                 ctx.schedule_self_msg(first_retry_delay, Spawn { retry_count: 0 });
             }
             Health::Success => {
+                info!(
+                    pipeline_id=?self.params.pipeline_id,
+                    generation=self.statistics.generation,
+                    "Indexing pipeline success."
+                );
                 return Err(ActorExitStatus::Success);
             }
         }
@@ -616,7 +568,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use quickwit_actors::{ActorState, Command, Universe};
+    use quickwit_actors::{ActorState, Command, Supervisable, Universe};
     use quickwit_common::ServiceStream;
     use quickwit_common::test_utils::wait_until_predicate;
     use quickwit_config::{IndexingSettings, SourceInputFormat, SourceParams};

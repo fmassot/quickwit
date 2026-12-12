@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use quickwit_actors::{
     Actor, ActorContext, ActorExitStatus, ActorHandle, HEARTBEAT, Handler, Health, Inbox, Mailbox,
-    SpawnContext, Supervisable,
+    SpawnContext,
 };
 use quickwit_common::KillSwitch;
 use quickwit_common::io::{IoControls, Limiter};
@@ -40,6 +40,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, error, info, instrument};
 
 use super::merge_planner::RunFinalizeMergePolicyAndQuit;
+use super::pipeline_health::PipelineHealth;
 use super::{MergeExecutor, MergePlanner, MergeSplitDownloader, Packager};
 use crate::actors::indexing_pipeline::wait_duration_before_retry;
 use crate::actors::publisher::DisconnectMergePlanner;
@@ -80,17 +81,6 @@ struct MergePipelineHandles {
     merge_uploader: ActorHandle<Uploader>,
     merge_publisher: ActorHandle<Publisher>,
     next_check_for_progress: Instant,
-}
-
-impl MergePipelineHandles {
-    fn should_check_for_progress(&mut self) -> bool {
-        let now = Instant::now();
-        let check_for_progress = now > self.next_check_for_progress;
-        if check_for_progress {
-            self.next_check_for_progress = now + *HEARTBEAT;
-        }
-        check_for_progress
-    }
 }
 
 // Messages
@@ -165,78 +155,6 @@ impl MergePipeline {
 
     pub fn merge_planner_mailbox(&self) -> &Mailbox<MergePlanner> {
         &self.merge_planner_mailbox
-    }
-
-    fn supervisables(&self) -> Vec<&dyn Supervisable> {
-        if let Some(handles) = &self.handles_opt {
-            let supervisables: Vec<&dyn Supervisable> = vec![
-                &handles.merge_planner,
-                &handles.merge_split_downloader,
-                &handles.merge_executor,
-                &handles.merge_packager,
-                &handles.merge_uploader,
-                &handles.merge_publisher,
-            ];
-            supervisables
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Performs healthcheck on all of the actors in the pipeline,
-    /// and consolidates the result.
-    fn healthcheck(&self, check_for_progress: bool) -> Health {
-        let mut healthy_actors: Vec<&str> = Default::default();
-        let mut failure_or_unhealthy_actors: Vec<&str> = Default::default();
-        let mut success_actors: Vec<&str> = Default::default();
-
-        for supervisable in self.supervisables() {
-            match supervisable.check_health(check_for_progress) {
-                Health::Healthy => {
-                    // At least one other actor is running.
-                    healthy_actors.push(supervisable.name());
-                }
-                Health::FailureOrUnhealthy => {
-                    failure_or_unhealthy_actors.push(supervisable.name());
-                }
-                Health::Success => {
-                    success_actors.push(supervisable.name());
-                }
-            }
-        }
-        if !failure_or_unhealthy_actors.is_empty() {
-            debug!(
-                index_uid=%self.params.pipeline_id.index_uid,
-                source_id=%self.params.pipeline_id.source_id,
-                generation=self.generation(),
-                healthy_actors=?healthy_actors,
-                failed_or_unhealthy_actors=?failure_or_unhealthy_actors,
-                success_actors=?success_actors,
-                "merge pipeline failed"
-            );
-            return Health::FailureOrUnhealthy;
-        }
-        if healthy_actors.is_empty() {
-            // All the actors finished successfully.
-            info!(
-                index_uid=%self.params.pipeline_id.index_uid,
-                source_id=%self.params.pipeline_id.source_id,
-                generation=self.generation(),
-                "merge pipeline completed successfully"
-            );
-            return Health::Success;
-        }
-        // No error at this point and there are still some actors running.
-        debug!(
-            index_uid=%self.params.pipeline_id.index_uid,
-            source_id=%self.params.pipeline_id.source_id,
-            generation=self.generation(),
-            healthy_actors=?healthy_actors,
-            failed_or_unhealthy_actors=?failure_or_unhealthy_actors,
-            success_actors=?success_actors,
-            "merge pipeline is running and healthy"
-        );
-        Health::Healthy
     }
 
     fn generation(&self) -> usize {
@@ -408,19 +326,49 @@ impl MergePipeline {
         let Some(handles) = self.handles_opt.as_mut() else {
             return Ok(());
         };
-        // While we check if the actor has terminated or not, we do not check for progress
-        // at every single loop. Instead, we wait for the `HEARTBEAT` duration to have elapsed,
-        // since our last check.
-        let check_for_progress = handles.should_check_for_progress();
-        let health = self.healthcheck(check_for_progress);
-        match health {
-            Health::Healthy => {}
+        let report = PipelineHealth::check(
+            &mut handles.next_check_for_progress,
+            &[
+                &handles.merge_planner,
+                &handles.merge_split_downloader,
+                &handles.merge_executor,
+                &handles.merge_packager,
+                &handles.merge_uploader,
+                &handles.merge_publisher,
+            ],
+        );
+        match report.status() {
+            Health::Healthy => {
+                debug!(
+                    index_uid=%self.params.pipeline_id.index_uid,
+                    source_id=%self.params.pipeline_id.source_id,
+                    generation=self.statistics.generation,
+                    healthy_actors=?report.healthy,
+                    failed_or_unhealthy_actors=?report.failed,
+                    success_actors=?report.succeeded,
+                    "merge pipeline is running and healthy"
+                );
+            }
             Health::FailureOrUnhealthy => {
+                debug!(
+                    index_uid=%self.params.pipeline_id.index_uid,
+                    source_id=%self.params.pipeline_id.source_id,
+                    generation=self.statistics.generation,
+                    healthy_actors=?report.healthy,
+                    failed_or_unhealthy_actors=?report.failed,
+                    success_actors=?report.succeeded,
+                    "merge pipeline failed"
+                );
                 self.terminate().await;
                 ctx.schedule_self_msg(*quickwit_actors::HEARTBEAT, Spawn { retry_count: 0 });
             }
             Health::Success => {
-                info!(index_uid=%self.params.pipeline_id.index_uid, "merge pipeline success, shutting down");
+                info!(
+                    index_uid=%self.params.pipeline_id.index_uid,
+                    source_id=%self.params.pipeline_id.source_id,
+                    generation=self.statistics.generation,
+                    "merge pipeline completed successfully"
+                );
                 return Err(ActorExitStatus::Success);
             }
         }
