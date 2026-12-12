@@ -25,7 +25,7 @@ use futures::future::{BoxFuture, FutureExt};
 use quickwit_common::ignore_error_kind;
 use quickwit_common::uri::Uri;
 use quickwit_config::StorageBackend;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
 
 use crate::metrics::object_storage_get_slice_in_flight_guards;
@@ -161,6 +161,53 @@ fn delete_all_dirs_if_empty<'a>(
     .boxed()
 }
 
+/// Maximum byte range eagerly read into memory when opening a local file stream so small term
+/// dictionary and postings streams finish in a single `spawn_blocking` call without leaving an
+/// open file descriptor.
+const EAGER_LOCAL_STREAM_MAX_BYTES: usize = 256 * 1024;
+
+/// Read buffer capacity for large local file streams so callers wrapping the stream in a small
+/// `BufReader` still issue 1 MiB filesystem reads instead of 8 KiB `spawn_blocking` hops.
+const LARGE_LOCAL_STREAM_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Reads up to `max_bytes` starting at `start_offset`, stopping cleanly at EOF if the file ends
+/// before `start_offset + max_bytes` (matching `File::take` stream semantics).
+fn read_up_to_from_file_offset(
+    file: &mut std::fs::File,
+    start_offset: u64,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut buffer = vec![0u8; max_bytes];
+    let mut total_read = 0usize;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while total_read < max_bytes {
+            match file.read_at(&mut buffer[total_read..], start_offset + total_read as u64) {
+                Ok(0) => break,
+                Ok(num_read) => total_read += num_read,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek};
+        file.seek(SeekFrom::Start(start_offset))?;
+        while total_read < max_bytes {
+            match file.read(&mut buffer[total_read..]) {
+                Ok(0) => break,
+                Ok(num_read) => total_read += num_read,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    buffer.truncate(total_read);
+    Ok(buffer)
+}
+
 #[async_trait]
 impl Storage for LocalFileStorage {
     async fn check_connectivity(&self) -> anyhow::Result<()> {
@@ -259,10 +306,34 @@ impl Storage for LocalFileStorage {
         path: &Path,
         range: Range<usize>,
     ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+        if range.is_empty() {
+            return Ok(Box::new(tokio::io::empty()));
+        }
         let full_path = self.full_path(path)?;
-        let mut file = tokio::fs::File::open(&full_path).await?;
-        file.seek(SeekFrom::Start(range.start as u64)).await?;
-        Ok(Box::new(file.take(range.len() as u64)))
+        tokio::task::spawn_blocking(
+            move || -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+                use std::io::Seek;
+
+                let mut file = std::fs::File::open(&full_path)?;
+                let range_len = range.len();
+                if range_len <= EAGER_LOCAL_STREAM_MAX_BYTES {
+                    let bytes =
+                        read_up_to_from_file_offset(&mut file, range.start as u64, range_len)?;
+                    return Ok(Box::new(std::io::Cursor::new(bytes)));
+                }
+                file.seek(SeekFrom::Start(range.start as u64))?;
+                let limited_file = tokio::fs::File::from_std(file).take(range_len as u64);
+                let buffer_capacity = range_len.min(LARGE_LOCAL_STREAM_BUFFER_BYTES);
+                Ok(Box::new(tokio::io::BufReader::with_capacity(
+                    buffer_capacity,
+                    limited_file,
+                )))
+            },
+        )
+        .await
+        .map_err(|_| {
+            StorageErrorKind::Internal.with_error(anyhow::anyhow!("opening file stream panicked"))
+        })?
     }
 
     #[tracing::instrument(name = "storage.local_file.delete", level = "debug", skip(self))]
@@ -389,7 +460,9 @@ impl StorageFactory for LocalFileStorageFactory {
 
     async fn resolve(&self, uri: &Uri) -> Result<Arc<dyn Storage>, StorageResolverError> {
         let storage = LocalFileStorage::from_uri(uri)?;
-        Ok(Arc::new(DebouncedStorage::new(storage)))
+        Ok(Arc::new(DebouncedStorage::without_stream_debouncing(
+            storage,
+        )))
     }
 }
 
@@ -507,6 +580,48 @@ mod tests {
         tokio::fs::create_dir_all(path_root.join("home/foo/bar")).await?;
         delete_all_dirs_if_empty(&path_root.join("home/foo"), Path::new("bar")).await?;
         assert_eq!(path_root.join("home/foo").try_exists().unwrap(), true);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_file_storage_get_slice_stream_small_and_large() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let uri = Uri::from_str(&format!("{}", temp_dir.path().display())).unwrap();
+        let storage = LocalFileStorageFactory.resolve(&uri).await?;
+
+        let payload: Vec<u8> = (0..(EAGER_LOCAL_STREAM_MAX_BYTES + 128 * 1024))
+            .map(|idx| (idx % 251) as u8)
+            .collect();
+        storage
+            .put(Path::new("stream.bin"), Box::new(payload.clone()))
+            .await?;
+
+        // Small range (eager cursor path)
+        let mut small_reader = storage
+            .get_slice_stream(Path::new("stream.bin"), 17..4096)
+            .await?;
+        let mut small_out = Vec::new();
+        small_reader.read_to_end(&mut small_out).await?;
+        assert_eq!(small_out, payload[17..4096]);
+
+        // Large range (> EAGER_LOCAL_STREAM_MAX_BYTES, buffered async File path)
+        let large_range = 123..(EAGER_LOCAL_STREAM_MAX_BYTES + 70_000);
+        let mut large_reader = storage
+            .get_slice_stream(Path::new("stream.bin"), large_range.clone())
+            .await?;
+        let mut large_out = Vec::new();
+        large_reader.read_to_end(&mut large_out).await?;
+        assert_eq!(large_out, payload[large_range]);
+
+        // Range extending past EOF stops at EOF like File::take
+        let tail_start = payload.len() - 32;
+        let mut tail_reader = storage
+            .get_slice_stream(Path::new("stream.bin"), tail_start..(payload.len() + 100))
+            .await?;
+        let mut tail_out = Vec::new();
+        tail_reader.read_to_end(&mut tail_out).await?;
+        assert_eq!(tail_out, payload[tail_start..]);
 
         Ok(())
     }
