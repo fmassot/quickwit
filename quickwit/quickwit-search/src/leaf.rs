@@ -325,6 +325,7 @@ pub(crate) async fn warmup(
     predicate_cache: Arc<dyn PredicateCache>,
     split_id: &str,
     warmup_memory: Option<&SplitWarmupMemory>,
+    tokenizer_manager: Option<&quickwit_query::tokenizers::TokenizerManager>,
 ) -> crate::Result<WarmupOutcome> {
     debug!(warmup_info=?warmup_info);
 
@@ -384,6 +385,7 @@ pub(crate) async fn warmup(
             split_id,
             priority,
             warmup_memory,
+            tokenizer_manager,
         )
         .await?;
         Ok::<(), SearchError>(())
@@ -585,6 +587,74 @@ impl QueryAstTransformer for WarmedHitsInjector {
     }
 }
 
+async fn warm_single_automaton_hitset<A>(
+    inv_idx: &tantivy::index::InvertedIndexReader,
+    automaton: A,
+    warm_postings: bool,
+    build_bitset: bool,
+    num_segments: usize,
+    max_doc: u32,
+    priority: Priority,
+) -> crate::Result<Option<(HitSet, Duration)>>
+where
+    A: quickwit_query::query_ast::FstAutomaton + Clone + Send + 'static,
+    A::State: Clone + Send + 'static,
+{
+    let cpu_intensive_executor = |task| async move {
+        crate::search_thread_pool()
+            .run_cpu_intensive_with_priority(priority, task)
+            .await
+            .map_err(|_| std::io::Error::other("task panicked"))?
+    };
+    if warm_postings {
+        // The callback API preserves request priority, unlike Tantivy's concrete executor.
+        inv_idx
+            .warm_postings_automaton(automaton.clone(), cpu_intensive_executor)
+            .await
+            .map_err(|error| SearchError::from(error).with_context("failed to load automaton"))?;
+    }
+    if !build_bitset {
+        return Ok(None);
+    }
+    if num_segments != 1 {
+        return Err(SearchError::Internal(
+            "predicate hitsets require a single-segment split".to_string(),
+        ));
+    }
+    // Sum only CPU batch execution time (excluding streamed downloads and
+    // executor queue wait) to estimate the work saved by caching.
+    let cpu_nanos = Arc::new(AtomicU64::new(0));
+    let timed_executor = |task: Box<dyn FnOnce() -> std::io::Result<()> + Send>| {
+        let cpu_nanos = cpu_nanos.clone();
+        cpu_intensive_executor(Box::new(move || {
+            let start = Instant::now();
+            let result = task();
+            cpu_nanos.fetch_add(
+                start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                Ordering::Relaxed,
+            );
+            result
+        }))
+    };
+    let bitset = inv_idx
+        .create_bitset_for_automaton(automaton, max_doc, timed_executor)
+        .await
+        .map_err(|error| {
+            SearchError::from(error).with_context("failed to build automaton hitset")
+        })?;
+    let (hits, cpu_time) = crate::search_thread_pool()
+        .run_cpu_intensive_with_priority(priority, move || {
+            let start = Instant::now();
+            let hits = HitSet::from_bitset(bitset);
+            let cpu_time =
+                Duration::from_nanos(cpu_nanos.load(Ordering::Relaxed)) + start.elapsed();
+            (hits, cpu_time)
+        })
+        .await
+        .map_err(|_| SearchError::Internal("automaton cache fill task panicked".to_string()))?;
+    Ok(Some((hits, cpu_time)))
+}
+
 async fn warm_up_automatons(
     searcher: &Searcher,
     warmup_info: &WarmupInfo,
@@ -592,96 +662,88 @@ async fn warm_up_automatons(
     split_id: &str,
     priority: Priority,
     warmup_memory: Option<&SplitWarmupMemory>,
+    tokenizer_manager: Option<&quickwit_query::tokenizers::TokenizerManager>,
 ) -> crate::Result<WarmedHits> {
-    let predicate_cache = &predicate_cache;
-    let mut warm_up_futures = Vec::new();
-    let cpu_intensive_executor = |task| async move {
-        crate::search_thread_pool()
-            .run_cpu_intensive_with_priority(priority, task)
-            .await
-            .map_err(|_| std::io::Error::other("task panicked"))?
+    if warmup_info.automatons_grouped_by_field.is_empty() {
+        return Ok(WarmedHits::default());
+    }
+    let default_tokenizer_manager;
+    let active_tokenizer_manager = match tokenizer_manager {
+        Some(manager) => manager,
+        None => {
+            default_tokenizer_manager = quickwit_query::create_default_quickwit_tokenizer_manager();
+            &default_tokenizer_manager
+        }
     };
+    let predicate_cache = &predicate_cache;
+    let num_segments = searcher.segment_readers().len();
+    let schema = searcher.schema();
+    let mut warm_up_futures = Vec::new();
     for (field, automatons) in &warmup_info.automatons_grouped_by_field {
+        let field_rejects_uppercase =
+            active_tokenizer_manager.field_guarantees_no_ascii_uppercase(schema, *field);
+        let is_json_field = matches!(
+            schema.get_field_entry(*field).field_type(),
+            tantivy::schema::FieldType::JsonObject(_)
+        );
         for segment_reader in searcher.segment_readers() {
             let inv_idx = segment_reader.inverted_index(*field)?;
             for (automaton, warmup) in automatons {
                 let inv_idx = inv_idx.clone();
                 let automaton = automaton.clone();
+                let max_doc = segment_reader.max_doc();
                 warm_up_futures.push(async move {
-                    let automaton = crate::search_thread_pool()
+                    let Automaton::Regex(path, regex) = automaton;
+                    let prefix = path.unwrap_or_default();
+                    let reject_ascii_uppercase =
+                        field_rejects_uppercase && (!is_json_field || !prefix.is_empty());
+                    let fst_regex = crate::search_thread_pool()
                         .run_cpu_intensive_with_priority(priority, move || {
-                            let Automaton::Regex(path, regex) = automaton;
-                            let automaton =
-                                get_or_compile_cached_fst_regex(&regex).ok_or_else(|| {
-                                    SearchError::InvalidArgument(format!(
-                                        "failed to parse regex `{regex}` during warmup"
-                                    ))
-                                })?;
-                            Ok::<_, SearchError>(quickwit_query::query_ast::JsonPathPrefix {
-                                automaton,
-                                prefix: path.unwrap_or_default(),
+                            get_or_compile_cached_fst_regex(&regex).ok_or_else(|| {
+                                SearchError::InvalidArgument(format!(
+                                    "failed to parse regex `{regex}` during warmup"
+                                ))
                             })
                         })
                         .await
                         .map_err(|_| {
                             SearchError::Internal("automaton compilation task panicked".to_string())
                         })??;
-                    if warmup.warm_postings {
-                        // The callback API preserves request priority, unlike Tantivy's concrete
-                        // executor.
-                        inv_idx
-                            .warm_postings_automaton(automaton.clone(), cpu_intensive_executor)
-                            .await
-                            .map_err(|error| {
-                                SearchError::from(error).with_context("failed to load automaton")
-                            })?;
-                    }
-                    if warmup.cache_keys.is_empty() {
-                        return Ok::<_, SearchError>(WarmedHits::default());
-                    }
-                    if searcher.segment_readers().len() != 1 {
-                        return Err(SearchError::Internal(
-                            "predicate hitsets require a single-segment split".to_string(),
-                        ));
-                    }
-                    // Sum only CPU batch execution time (excluding streamed downloads and
-                    // executor queue wait) to estimate the work saved by caching.
-                    let cpu_nanos = Arc::new(AtomicU64::new(0));
-                    let timed_executor = |task: Box<dyn FnOnce() -> std::io::Result<()> + Send>| {
-                        let cpu_nanos = cpu_nanos.clone();
-                        cpu_intensive_executor(Box::new(move || {
-                            let start = Instant::now();
-                            let result = task();
-                            cpu_nanos.fetch_add(
-                                start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                                Ordering::Relaxed,
-                            );
-                            result
-                        }))
-                    };
-                    let bitset = inv_idx
-                        .create_bitset_for_automaton(
-                            automaton,
-                            segment_reader.max_doc(),
-                            timed_executor,
+                    let build_bitset = !warmup.cache_keys.is_empty();
+                    let hitset_opt = if reject_ascii_uppercase {
+                        warm_single_automaton_hitset(
+                            &inv_idx,
+                            quickwit_query::query_ast::JsonPathPrefix {
+                                automaton: Arc::new(
+                                    quickwit_query::query_ast::RejectAsciiUppercase(fst_regex),
+                                ),
+                                prefix,
+                            },
+                            warmup.warm_postings,
+                            build_bitset,
+                            num_segments,
+                            max_doc,
+                            priority,
                         )
-                        .await
-                        .map_err(|error| {
-                            SearchError::from(error)
-                                .with_context("failed to build automaton hitset")
-                        })?;
-                    let (hits, cpu_time) = crate::search_thread_pool()
-                        .run_cpu_intensive_with_priority(priority, move || {
-                            let start = Instant::now();
-                            let hits = HitSet::from_bitset(bitset);
-                            let cpu_time = Duration::from_nanos(cpu_nanos.load(Ordering::Relaxed))
-                                + start.elapsed();
-                            (hits, cpu_time)
-                        })
-                        .await
-                        .map_err(|_| {
-                            SearchError::Internal("automaton cache fill task panicked".to_string())
-                        })?;
+                        .await?
+                    } else {
+                        warm_single_automaton_hitset(
+                            &inv_idx,
+                            quickwit_query::query_ast::JsonPathPrefix {
+                                automaton: fst_regex,
+                                prefix,
+                            },
+                            warmup.warm_postings,
+                            build_bitset,
+                            num_segments,
+                            max_doc,
+                            priority,
+                        )
+                        .await?
+                    };
+                    let Some((hits, cpu_time)) = hitset_opt else {
+                        return Ok::<_, SearchError>(WarmedHits::default());
+                    };
                     if let Some(warmup_memory) = warmup_memory {
                         let hitset_num_bytes = hits.num_bytes() as u64;
                         warmup_memory
@@ -990,6 +1052,7 @@ async fn leaf_search_single_split(
             ctx.searcher_context.predicate_cache.clone(),
             &split_id,
             Some(warmup_memory.as_ref()),
+            Some(ctx.doc_mapper.tokenizer_manager()),
         )
         .instrument(warmup_span.clone())
         .await
@@ -3223,6 +3286,7 @@ mod tests {
                 SearcherContext::for_test().predicate_cache.clone(),
                 "split",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3337,6 +3401,7 @@ mod tests {
                     cache.clone(),
                     "split",
                     None,
+                    Some(doc_mapper.tokenizer_manager()),
                 )
                 .await
                 .unwrap() else {
@@ -3405,6 +3470,7 @@ mod tests {
             split_id,
             Priority::default(),
             None,
+            Some(doc_mapper.tokenizer_manager()),
         )
         .await
         .unwrap();
@@ -3466,6 +3532,7 @@ mod tests {
             "split",
             Priority::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3491,6 +3558,7 @@ mod tests {
             predicate_cache,
             "split",
             Priority::default(),
+            None,
             None,
         )
         .await
@@ -3564,6 +3632,7 @@ mod tests {
             SearcherContext::for_test().predicate_cache.clone(),
             "split",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3583,6 +3652,122 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(drain_fast_field_reads(&debug_directory), 0);
+    }
+
+    #[tokio::test]
+    async fn test_lowercased_regex_warmup_skips_uppercase_sstable_blocks() {
+        use tantivy::DocSet;
+
+        let mut schema_builder = Schema::builder();
+        let body = schema_builder.add_text_field("body", tantivy::schema::TEXT);
+        let raw_options = tantivy::schema::TextOptions::default().set_indexing_options(
+            tantivy::schema::TextFieldIndexing::default().set_tokenizer("raw"),
+        );
+        let raw_field = schema_builder.add_text_field("raw_body", raw_options);
+        let ram_directory = RamDirectory::create();
+        let mut index = Index::create(
+            ram_directory.clone(),
+            schema_builder.build(),
+            Default::default(),
+        )
+        .unwrap();
+        index.set_tokenizers(
+            quickwit_query::create_default_quickwit_tokenizer_manager()
+                .tantivy_manager()
+                .clone(),
+        );
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        // Populate enough `'9'*`, `'a'*`, and `'b'*` tokens to span multiple ~4 KiB SSTable blocks
+        // across the `('9'..'a')` ASCII boundary, followed by `'conn*'` tokens.
+        for idx in 0..1500 {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(body, format!("9999_{idx:06} aaaa_{idx:06} bbbb_{idx:06}"));
+            writer.add_document(doc).unwrap();
+        }
+        let mut match_doc = TantivyDocument::default();
+        match_doc.add_text(body, "connection_established");
+        match_doc.add_text(raw_field, "CONN_RAW");
+        writer.add_document(match_doc).unwrap();
+        writer.commit().unwrap();
+
+        let debug_directory = DebugProxyDirectory::wrap(ram_directory);
+        let searcher = Index::open(debug_directory.clone())
+            .unwrap()
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap()
+            .searcher();
+        let _ = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let _ = searcher
+            .segment_reader(0)
+            .inverted_index(raw_field)
+            .unwrap();
+        let _ = debug_directory.drain_read_operations().count();
+
+        let predicate_cache = SearcherContext::for_test().predicate_cache.clone();
+        let lowercased_warmup = WarmupInfo {
+            automatons_grouped_by_field: HashMap::from([(
+                body,
+                HashMap::from([(
+                    Automaton::Regex(None, "(?i)conn.*".to_string()),
+                    quickwit_doc_mapper::AutomatonWarmup::cache_hits(HashSet::from([
+                        "lower-key".to_string()
+                    ])),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        let hits = warm_up_automatons(
+            &searcher,
+            &lowercased_warmup,
+            predicate_cache.clone(),
+            "split",
+            Priority::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits["lower-key"].1.size_hint(), 1);
+        let term_bytes_read: usize = debug_directory
+            .drain_read_operations()
+            .filter(|op| op.path.extension() == Some(std::ffi::OsStr::new("term")))
+            .map(|op| op.num_bytes)
+            .sum();
+        // Only the single ~4 KiB SSTable block containing "connection_established" should be read,
+        // NOT the `('9'..'a')` boundary block or the intermediate `'aaaa_*'` / `'bbbb_*'` blocks.
+        assert!(
+            term_bytes_read < 8_192,
+            "expected < 8 KiB .term read on lowercased field, got {term_bytes_read} bytes"
+        );
+
+        // Conversely, on a `raw` (non-lowercasing) field, `(?i)conn.*` MUST still match
+        // `"CONN_RAW"`.
+        let raw_warmup = WarmupInfo {
+            automatons_grouped_by_field: HashMap::from([(
+                raw_field,
+                HashMap::from([(
+                    Automaton::Regex(None, "(?i)conn.*".to_string()),
+                    quickwit_doc_mapper::AutomatonWarmup::cache_hits(HashSet::from([
+                        "raw-key".to_string()
+                    ])),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        let raw_hits = warm_up_automatons(
+            &searcher,
+            &raw_warmup,
+            predicate_cache,
+            "split",
+            Priority::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_hits["raw-key"].1.size_hint(), 1);
     }
 
     fn nz(n: usize) -> std::num::NonZeroUsize {
