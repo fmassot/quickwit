@@ -21,13 +21,7 @@ use tantivy::schema::{Field, FieldType, Schema as TantivySchema};
 
 use super::regex_query::build_regex_automaton_query;
 use super::{BuildTantivyAst, QueryAst};
-<<<<<<< HEAD
 use crate::query_ast::{BuildTantivyAstContext, TantivyQueryAst};
-=======
-use crate::query_ast::{
-    AutomatonQuery, BuildTantivyAstContext, JsonPathPrefix, RejectAsciiUppercase, TantivyQueryAst,
-};
->>>>>>> fmassot/perf-lowercased-regex-automaton
 use crate::tokenizers::TokenizerManager;
 use crate::{InvalidQuery, find_field_or_hit_dynamic};
 

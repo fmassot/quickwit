@@ -334,17 +334,70 @@ mod tests {
     #[test]
     fn test_matches_tantivy_fst_regex_across_patterns_and_inputs() {
         let patterns = [
-            "conn.*", "(?i)conn.*", "(?s)conn.*", "(?is)conn.*", ".*tion", "(?i).*tion",
-            "(?s).*tion", "(?si).*tion", ".*nnec.*", "(?i).*nnec.*", "(?s).*nnec.*",
-            "(?is).*nnec.*", ".*a", ".*a.*", "a.*", ".*aa", ".*aabaa", "(?i).*aabaa.*", ".*sk",
-            ".*foo\\.bar.*", ".*foo\\\\.*", "foo\\-bar.*", "123.*",
+            "conn.*",
+            "(?i)conn.*",
+            "(?s)conn.*",
+            "(?is)conn.*",
+            ".*tion",
+            "(?i).*tion",
+            "(?s).*tion",
+            "(?si).*tion",
+            ".*nnec.*",
+            "(?i).*nnec.*",
+            "(?s).*nnec.*",
+            "(?is).*nnec.*",
+            ".*a",
+            ".*a.*",
+            "a.*",
+            ".*aa",
+            ".*aabaa",
+            "(?i).*aabaa.*",
+            ".*sk",
+            ".*foo\\.bar.*",
+            ".*foo\\\\.*",
+            "foo\\-bar.*",
+            "123.*",
         ];
         let inputs = [
-            "", "a", "aa", "aaa", "aab", "aabaa", "aabaabaa", "aabaab", "AABAABAA", "conn",
-            "connection", "CONNection", "xconnection", "tion", "TION", "attention", "tionx",
-            "nnec", "nnnec", "nnennec", "NNEC", "foo.bar", "fooXbar", "foo\\", "foo\\bar",
-            "foo-bar-baz", "sk", "SK", "123", "1234", "conn\nend", "start\ntion", "a\nnnec\nb",
-            "café_tion", "café_nnec_日本語", "conn_日本語", "日本語_conn", "K", "ſ",
+            "",
+            "a",
+            "aa",
+            "aaa",
+            "aab",
+            "aabaa",
+            "aabaabaa",
+            "aabaab",
+            "AABAABAA",
+            "conn",
+            "connection",
+            "CONNection",
+            "xconnection",
+            "tion",
+            "TION",
+            "attention",
+            "tionx",
+            "nnec",
+            "nnnec",
+            "nnennec",
+            "NNEC",
+            "foo.bar",
+            "fooXbar",
+            "foo\\",
+            "foo\\bar",
+            "foo-bar-baz",
+            "sk",
+            "SK",
+            "123",
+            "1234",
+            "conn\nend",
+            "start\ntion",
+            "a\nnnec\nb",
+            "café_tion",
+            "café_nnec_日本語",
+            "conn_日本語",
+            "日本語_conn",
+            "K",
+            "ſ",
         ];
 
         for pattern in patterns {
@@ -354,7 +407,11 @@ mod tests {
             let fst_regex = Regex::new(pattern).unwrap();
             for input in inputs {
                 let expected = eval(&fst_regex, input);
-                assert_eq!(eval(&dfa, input), expected, "pattern `{pattern}` on `{input:?}`");
+                assert_eq!(
+                    eval(&dfa, input),
+                    expected,
+                    "pattern `{pattern}` on `{input:?}`"
+                );
                 let has_upper = input.bytes().any(|byte| byte.is_ascii_uppercase());
                 assert_eq!(eval(&dfa_lower, input), expected && !has_upper);
             }
@@ -414,32 +471,12 @@ mod tests {
 
     #[test]
     fn test_unsupported_patterns_return_none() {
+        #[rustfmt::skip]
         let unsupported = [
-            "",
-            ".*",
-            ".*.*",
-            "exact",
-            "(?i)exact",
-            "(?i).*key",
-            "(?i).*Key.*",
-            "(?i).*status",
-            "(?i)Status.*",
-            "(?m).*tion",
-            "(?-i).*tion",
-            "(?i:.*tion)",
-            "().*tion",
-            "c.che",
-            ".*a+.*",
-            ".*a?.*",
-            ".*a|b.*",
-            ".*[ab].*",
-            ".*\\d.*",
-            ".*\\w.*",
-            ".*foo\\.*",
-            ".*café",
-            ".*a\nb",
-            ".*foo.*bar",
-            ".*\\",
+            "", ".*", ".*.*", "exact", "(?i)exact", "(?i).*key", "(?i).*Key.*", "(?i).*status",
+            "(?i)Status.*", "(?m).*tion", "(?-i).*tion", "(?i:.*tion)", "().*tion", "c.che",
+            ".*a+.*", ".*a?.*", ".*a|b.*", ".*[ab].*", ".*\\d.*", ".*\\w.*", ".*foo\\.*",
+            ".*café", ".*a\nb", ".*foo.*bar", ".*\\",
         ];
         for pattern in unsupported {
             assert!(

@@ -713,10 +713,8 @@ async fn warm_up_automatons(
                     let non_empty_prefix = path.filter(|prefix| !prefix.is_empty());
                     let reject_ascii_uppercase =
                         field_rejects_uppercase && (!is_json_field || non_empty_prefix.is_some());
-                    let required_bytes = extract_required_bytes_from_regex_for_field(
-                        &regex,
-                        reject_ascii_uppercase,
-                    );
+                    let required_bytes =
+                        extract_required_bytes_from_regex_for_field(&regex, reject_ascii_uppercase);
                     let build_bitset = !warmup.cache_keys.is_empty();
                     let hitset_opt = if let Some(dfa) =
                         AsciiLiteralDfa::try_from_regex_with_options(&regex, reject_ascii_uppercase)
