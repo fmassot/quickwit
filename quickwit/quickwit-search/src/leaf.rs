@@ -589,6 +589,7 @@ impl QueryAstTransformer for WarmedHitsInjector {
 async fn warm_single_automaton<A>(
     inv_idx: &tantivy::index::InvertedIndexReader,
     automaton: A,
+    required_bytes: Option<tantivy::termdict::RequiredBytes>,
     warm_postings: bool,
     build_bitset: bool,
     num_segments: usize,
@@ -608,7 +609,11 @@ where
     if warm_postings {
         // The callback API preserves request priority, unlike Tantivy's concrete executor.
         inv_idx
-            .warm_postings_automaton(automaton.clone(), cpu_intensive_executor)
+            .warm_postings_automaton_with_required_bytes(
+                automaton.clone(),
+                required_bytes,
+                cpu_intensive_executor,
+            )
             .await
             .map_err(|error| SearchError::from(error).with_context("failed to load automaton"))?;
     }
@@ -636,7 +641,12 @@ where
         }))
     };
     let bitset = inv_idx
-        .create_bitset_for_automaton(automaton, max_doc, timed_executor)
+        .create_bitset_for_automaton_with_required_bytes(
+            automaton,
+            required_bytes,
+            max_doc,
+            timed_executor,
+        )
         .await
         .map_err(|error| {
             SearchError::from(error).with_context("failed to build automaton hitset")
@@ -675,6 +685,8 @@ async fn warm_up_automatons(
                 let segment_id = segment_reader.segment_id();
                 warm_up_futures.push(async move {
                     let Automaton::Regex(path, regex) = automaton;
+                    let required_bytes =
+                        quickwit_query::query_ast::extract_required_bytes_from_regex(&regex);
                     let non_empty_prefix = path.filter(|prefix| !prefix.is_empty());
                     let build_bitset = !warmup.cache_keys.is_empty();
                     let hitset_opt = if let Some(dfa) = AsciiLiteralDfa::try_from_regex(&regex) {
@@ -686,6 +698,7 @@ async fn warm_up_automatons(
                                         prefix,
                                         automaton: Arc::new(dfa),
                                     },
+                                    required_bytes,
                                     warmup.warm_postings,
                                     build_bitset,
                                     num_segments,
@@ -698,6 +711,7 @@ async fn warm_up_automatons(
                                 warm_single_automaton(
                                     &inv_idx,
                                     dfa,
+                                    required_bytes,
                                     warmup.warm_postings,
                                     build_bitset,
                                     num_segments,
@@ -730,6 +744,7 @@ async fn warm_up_automatons(
                                         prefix,
                                         automaton: fst_regex,
                                     },
+                                    required_bytes,
                                     warmup.warm_postings,
                                     build_bitset,
                                     num_segments,
@@ -742,6 +757,7 @@ async fn warm_up_automatons(
                                 warm_single_automaton(
                                     &inv_idx,
                                     SharedAutomaton(fst_regex),
+                                    required_bytes,
                                     warmup.warm_postings,
                                     build_bitset,
                                     num_segments,

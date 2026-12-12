@@ -403,7 +403,7 @@ encoding_rs = "=0.8.35"
 [patch.crates-io]
 sasl2-sys = { git = "https://github.com/quickwit-oss/rust-sasl/", rev = "085a4c7" }
 
-# Local Tantivy combined branch `fmassot/perf-log-search-combined` (PR 4 + PR 6 + PR 7).
+# Local Tantivy combined branch `fmassot/perf-log-search-combined` (PR 4 + PR 6 + PR 7 + PR 8).
 [patch."https://github.com/quickwit-oss/tantivy/"]
 jitexpr = { path = "../../tantivy/jitexpr" }
 ownedbytes = { path = "../../tantivy/ownedbytes" }

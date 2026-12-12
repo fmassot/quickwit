@@ -165,18 +165,30 @@ pub(crate) fn build_regex_automaton_query(
     json_path: Option<Vec<u8>>,
     regex: &str,
 ) -> anyhow::Result<TantivyQueryAst> {
+    let required_bytes = super::extract_required_bytes_from_regex(regex);
     if let Some(dfa) = AsciiLiteralDfa::try_from_regex(regex) {
         let automaton = Arc::new(dfa);
-        return Ok(wrap_automaton_query(field, json_path, automaton));
+        return Ok(wrap_automaton_query(
+            field,
+            json_path,
+            automaton,
+            required_bytes,
+        ));
     }
     let automaton = Arc::new(tantivy_fst::Regex::new(regex)?);
-    Ok(wrap_automaton_query(field, json_path, automaton))
+    Ok(wrap_automaton_query(
+        field,
+        json_path,
+        automaton,
+        required_bytes,
+    ))
 }
 
 fn wrap_automaton_query<A>(
     field: Field,
     json_path: Option<Vec<u8>>,
     automaton: Arc<A>,
+    required_bytes: Option<tantivy::termdict::RequiredBytes>,
 ) -> TantivyQueryAst
 where
     A: tantivy_fst::Automaton + Send + Sync + 'static,
@@ -186,9 +198,15 @@ where
         Some(prefix) if !prefix.is_empty() => AutomatonQuery {
             field,
             automaton: Arc::new(JsonPathPrefix { prefix, automaton }),
+            required_bytes,
         }
         .into(),
-        _ => AutomatonQuery { field, automaton }.into(),
+        _ => AutomatonQuery {
+            field,
+            automaton,
+            required_bytes,
+        }
+        .into(),
     }
 }
 
@@ -344,6 +362,7 @@ mod prefix {
     pub struct AutomatonQuery<A> {
         pub automaton: Arc<A>,
         pub field: Field,
+        pub required_bytes: Option<tantivy::termdict::RequiredBytes>,
     }
 
     impl<A> std::fmt::Debug for AutomatonQuery<A> {
@@ -351,6 +370,7 @@ mod prefix {
             f.debug_struct("AutomatonQuery")
                 .field("field", &self.field)
                 .field("automaton", &std::any::type_name::<A>())
+                .field("required_bytes", &self.required_bytes)
                 .finish()
         }
     }
@@ -360,6 +380,7 @@ mod prefix {
             AutomatonQuery {
                 automaton: self.automaton.clone(),
                 field: self.field,
+                required_bytes: self.required_bytes,
             }
         }
     }
@@ -368,10 +389,10 @@ mod prefix {
     where A::State: Clone
     {
         fn weight(&self, _enabled_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-            Ok(Box::new(AutomatonWeight::<A>::new(
-                self.field,
-                self.automaton.clone(),
-            )))
+            Ok(Box::new(
+                AutomatonWeight::<A>::new(self.field, self.automaton.clone())
+                    .with_required_bytes(self.required_bytes),
+            ))
         }
     }
 }
