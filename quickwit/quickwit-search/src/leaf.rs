@@ -76,6 +76,9 @@ use crate::search_permit_provider::{
     SearchPermit, SearchPermitFuture, compute_initial_memory_allocation,
 };
 use crate::service::{SearcherContext, deserialize_doc_mapper};
+use crate::single_bucket_histogram::{
+    is_unfiltered_match_all_for_split, try_plan_single_bucket_date_histogram,
+};
 use crate::split_warmup_memory::SplitWarmupMemory;
 use crate::{QuickwitAggregations, SearchError};
 
@@ -981,6 +984,21 @@ async fn leaf_search_single_split(
         return Ok(Some(get_leaf_resp_from_count(split.num_docs)));
     }
 
+    let single_bucket_histogram_plan = try_plan_single_bucket_date_histogram(
+        &search_request,
+        &split,
+        ctx.doc_mapper.timestamp_field_name(),
+        ctx.searcher_context
+            .searcher_config
+            .aggregation_bucket_limit,
+    );
+    if let Some(plan) = &single_bucket_histogram_plan
+        && is_unfiltered_match_all_for_split(&query_ast, &search_request)
+    {
+        leaf_search_state_guard.set_state(SplitSearchState::PrunedBeforeWarmup);
+        return Ok(Some(plan.build_leaf_response(split.num_docs)?));
+    }
+
     let split_id = split.split_id.to_string();
     let byte_range_cache = ByteRangeCache::with_infinite_capacity();
     // Wrap storage at request scope so we observe per-split download volume.
@@ -1068,7 +1086,11 @@ async fn leaf_search_single_split(
         .await
         .map_err(|_| SearchError::Internal("query compilation task panicked".to_string()))??;
 
-    let collector_warmup_info = collector.warmup_info();
+    let collector_warmup_info = if single_bucket_histogram_plan.is_some() {
+        WarmupInfo::default()
+    } else {
+        collector.warmup_info()
+    };
     warmup_info.merge(collector_warmup_info);
     warmup_info.simplify();
 
@@ -1269,6 +1291,20 @@ async fn leaf_search_single_split(
                 let mut leaf_search_response: LeafSearchResponse =
                     if is_metadata_count_request_with_ast(&query_ast, &simplified_search_request) {
                         get_leaf_resp_from_count(searcher.num_docs())
+                    } else if let Some(plan) = &single_bucket_histogram_plan {
+                        let count = if is_unfiltered_match_all_for_split(
+                            &query_ast,
+                            &simplified_search_request,
+                        ) {
+                            searcher.num_docs()
+                        } else {
+                            query.count(&searcher).inspect_err(|_| {
+                                leaf_search_state_guard.set_state(SplitSearchState::Error(
+                                    SplitSearchErrorKind::TantivySearch,
+                                ))
+                            })? as u64
+                        };
+                        plan.build_leaf_response(count)?
                     } else if collector.is_count_only() {
                         let count = query.count(&searcher).inspect_err(|_| {
                             leaf_search_state_guard.set_state(SplitSearchState::Error(
