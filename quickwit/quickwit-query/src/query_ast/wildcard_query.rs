@@ -192,6 +192,7 @@ impl BuildTantivyAst for WildcardQuery {
             }
             Err(e) => return Err(e),
         };
+        let required_bytes = super::extract_required_bytes_from_regex(&regex);
         let regex =
             tantivy_fst::Regex::new(&regex).context("failed to parse regex built from wildcard")?;
         let regex_automaton_with_path = JsonPathPrefix {
@@ -201,6 +202,7 @@ impl BuildTantivyAst for WildcardQuery {
         let regex_query_with_path = AutomatonQuery {
             field,
             automaton: Arc::new(regex_automaton_with_path),
+            required_bytes,
         };
         Ok(regex_query_with_path.into())
     }
