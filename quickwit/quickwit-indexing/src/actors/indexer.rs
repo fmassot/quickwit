@@ -126,11 +126,10 @@ impl IndexerState {
             .set_progress(ctx.progress().clone())
             .set_kill_switch(ctx.kill_switch().clone())
             .set_component("indexer");
-        let doc_id_clusterer_opt = if self.fingerprinter_opt.is_some() {
-            Some(DocIdClusterer::default())
-        } else {
-            None
-        };
+        let doc_id_clusterer_opt = self
+            .fingerprinter_opt
+            .as_ref()
+            .map(|fingerprinter| DocIdClusterer::from_config(fingerprinter.config()));
 
         let indexed_split = IndexedSplitBuilder::new_in_dir(
             self.pipeline_id.clone(),
@@ -330,7 +329,7 @@ impl IndexerState {
             let split_doc_id = indexed_split.split_attrs.num_docs as DocId;
             indexed_split.split_attrs.num_docs += 1;
             if let Some(doc_id_clusterer) = indexed_split.doc_id_clusterer_opt.as_mut() {
-                doc_id_clusterer.push(fingerprint_opt, split_doc_id);
+                doc_id_clusterer.push_with_timestamp(fingerprint_opt, timestamp_opt, split_doc_id);
             }
             if let Some(timestamp) = timestamp_opt {
                 record_timestamp(timestamp, &mut indexed_split.split_attrs.time_range);

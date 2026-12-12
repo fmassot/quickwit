@@ -61,7 +61,8 @@ qw_env_vars!(
     QW_METASTORE_URI,
     QW_NODE_ID,
     QW_PEER_SEEDS,
-    QW_REST_LISTEN_PORT
+    QW_REST_LISTEN_PORT,
+    QW_DOCS_CLUSTERING_TIME_BUCKET_SECS
 );
 
 #[cfg(test)]
