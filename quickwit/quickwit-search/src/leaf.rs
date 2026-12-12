@@ -43,8 +43,9 @@ use quickwit_proto::types::SplitId;
 use quickwit_query::query_ast::{
     AsciiLiteralDfa, BoolQuery, CacheNode, FstAutomaton, HitSet, JsonPathPrefix,
     MarkAutomatonCacheMisses, PredicateCache, PredicateCacheInjector, QueryAst,
-    QueryAstTransformer, QueryAstVisitorMut, RangeQuery, SharedAutomaton, TermQuery,
-    get_or_compile_cached_fst_regex, wrap_automaton_predicates,
+    QueryAstTransformer, QueryAstVisitorMut, RangeQuery, RejectAsciiUppercase, SharedAutomaton,
+    TermQuery, extract_required_bytes_from_regex_for_field, get_or_compile_cached_fst_regex,
+    wrap_automaton_predicates,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -326,6 +327,7 @@ pub(crate) async fn warmup(
     predicate_cache: Arc<dyn PredicateCache>,
     split_id: &str,
     warmup_memory: Option<&SplitWarmupMemory>,
+    tokenizer_manager: Option<&quickwit_query::tokenizers::TokenizerManager>,
 ) -> crate::Result<WarmupOutcome> {
     debug!(warmup_info=?warmup_info);
 
@@ -385,6 +387,7 @@ pub(crate) async fn warmup(
             split_id,
             priority,
             warmup_memory,
+            tokenizer_manager,
         )
         .await?;
         Ok::<(), SearchError>(())
@@ -671,11 +674,30 @@ async fn warm_up_automatons(
     split_id: &str,
     priority: Priority,
     warmup_memory: Option<&SplitWarmupMemory>,
+    tokenizer_manager: Option<&quickwit_query::tokenizers::TokenizerManager>,
 ) -> crate::Result<WarmedHits> {
+    if warmup_info.automatons_grouped_by_field.is_empty() {
+        return Ok(WarmedHits::default());
+    }
+    let default_tokenizer_manager;
+    let active_tokenizer_manager = match tokenizer_manager {
+        Some(manager) => manager,
+        None => {
+            default_tokenizer_manager = quickwit_query::create_default_quickwit_tokenizer_manager();
+            &default_tokenizer_manager
+        }
+    };
     let predicate_cache = &predicate_cache;
     let num_segments = searcher.segment_readers().len();
+    let schema = searcher.schema();
     let mut warm_up_futures = Vec::new();
     for (field, automatons) in &warmup_info.automatons_grouped_by_field {
+        let field_rejects_uppercase =
+            active_tokenizer_manager.field_guarantees_no_ascii_uppercase(schema, *field);
+        let is_json_field = matches!(
+            schema.get_field_entry(*field).field_type(),
+            tantivy::schema::FieldType::JsonObject(_)
+        );
         for segment_reader in searcher.segment_readers() {
             let inv_idx = segment_reader.inverted_index(*field)?;
             for (automaton, warmup) in automatons {
@@ -685,11 +707,17 @@ async fn warm_up_automatons(
                 let segment_id = segment_reader.segment_id();
                 warm_up_futures.push(async move {
                     let Automaton::Regex(path, regex) = automaton;
-                    let required_bytes =
-                        quickwit_query::query_ast::extract_required_bytes_from_regex(&regex);
                     let non_empty_prefix = path.filter(|prefix| !prefix.is_empty());
+                    let reject_ascii_uppercase =
+                        field_rejects_uppercase && (!is_json_field || non_empty_prefix.is_some());
+                    let required_bytes = extract_required_bytes_from_regex_for_field(
+                        &regex,
+                        reject_ascii_uppercase,
+                    );
                     let build_bitset = !warmup.cache_keys.is_empty();
-                    let hitset_opt = if let Some(dfa) = AsciiLiteralDfa::try_from_regex(&regex) {
+                    let hitset_opt = if let Some(dfa) =
+                        AsciiLiteralDfa::try_from_regex_with_options(&regex, reject_ascii_uppercase)
+                    {
                         match non_empty_prefix {
                             Some(prefix) => {
                                 warm_single_automaton(
@@ -736,8 +764,24 @@ async fn warm_up_automatons(
                                     "automaton compilation task panicked".to_string(),
                                 )
                             })??;
-                        match non_empty_prefix {
-                            Some(prefix) => {
+                        match (non_empty_prefix, reject_ascii_uppercase) {
+                            (Some(prefix), true) => {
+                                warm_single_automaton(
+                                    &inv_idx,
+                                    JsonPathPrefix {
+                                        prefix,
+                                        automaton: Arc::new(RejectAsciiUppercase(fst_regex)),
+                                    },
+                                    required_bytes,
+                                    warmup.warm_postings,
+                                    build_bitset,
+                                    num_segments,
+                                    max_doc,
+                                    priority,
+                                )
+                                .await?
+                            }
+                            (Some(prefix), false) => {
                                 warm_single_automaton(
                                     &inv_idx,
                                     JsonPathPrefix {
@@ -753,7 +797,20 @@ async fn warm_up_automatons(
                                 )
                                 .await?
                             }
-                            None => {
+                            (None, true) => {
+                                warm_single_automaton(
+                                    &inv_idx,
+                                    RejectAsciiUppercase(fst_regex),
+                                    required_bytes,
+                                    warmup.warm_postings,
+                                    build_bitset,
+                                    num_segments,
+                                    max_doc,
+                                    priority,
+                                )
+                                .await?
+                            }
+                            (None, false) => {
                                 warm_single_automaton(
                                     &inv_idx,
                                     SharedAutomaton(fst_regex),
@@ -1078,6 +1135,7 @@ async fn leaf_search_single_split(
             ctx.searcher_context.predicate_cache.clone(),
             &split_id,
             Some(warmup_memory.as_ref()),
+            Some(ctx.doc_mapper.tokenizer_manager()),
         )
         .instrument(warmup_span.clone())
         .await
@@ -3457,6 +3515,7 @@ mod tests {
                 SearcherContext::for_test().predicate_cache.clone(),
                 "split",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3571,6 +3630,7 @@ mod tests {
                     cache.clone(),
                     "split",
                     None,
+                    Some(doc_mapper.tokenizer_manager()),
                 )
                 .await
                 .unwrap() else {
@@ -3639,6 +3699,7 @@ mod tests {
             split_id,
             Priority::default(),
             None,
+            Some(doc_mapper.tokenizer_manager()),
         )
         .await
         .unwrap();
@@ -3700,6 +3761,7 @@ mod tests {
             "split",
             Priority::default(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3725,6 +3787,7 @@ mod tests {
             predicate_cache,
             "split",
             Priority::default(),
+            None,
             None,
         )
         .await
@@ -3798,6 +3861,7 @@ mod tests {
             SearcherContext::for_test().predicate_cache.clone(),
             "split",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3817,6 +3881,122 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(drain_fast_field_reads(&debug_directory), 0);
+    }
+
+    #[tokio::test]
+    async fn test_lowercased_regex_warmup_skips_uppercase_sstable_blocks() {
+        use tantivy::DocSet;
+
+        let mut schema_builder = Schema::builder();
+        let body = schema_builder.add_text_field("body", tantivy::schema::TEXT);
+        let raw_options = tantivy::schema::TextOptions::default().set_indexing_options(
+            tantivy::schema::TextFieldIndexing::default().set_tokenizer("raw"),
+        );
+        let raw_field = schema_builder.add_text_field("raw_body", raw_options);
+        let ram_directory = RamDirectory::create();
+        let mut index = Index::create(
+            ram_directory.clone(),
+            schema_builder.build(),
+            Default::default(),
+        )
+        .unwrap();
+        index.set_tokenizers(
+            quickwit_query::create_default_quickwit_tokenizer_manager()
+                .tantivy_manager()
+                .clone(),
+        );
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        // Populate enough `'9'*`, `'a'*`, and `'b'*` tokens to span multiple ~4 KiB SSTable blocks
+        // across the `('9'..'a')` ASCII boundary, followed by `'conn*'` tokens.
+        for idx in 0..1500 {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(body, format!("9999_{idx:06} aaaa_{idx:06} bbbb_{idx:06}"));
+            writer.add_document(doc).unwrap();
+        }
+        let mut match_doc = TantivyDocument::default();
+        match_doc.add_text(body, "connection_established");
+        match_doc.add_text(raw_field, "CONN_RAW");
+        writer.add_document(match_doc).unwrap();
+        writer.commit().unwrap();
+
+        let debug_directory = DebugProxyDirectory::wrap(ram_directory);
+        let searcher = Index::open(debug_directory.clone())
+            .unwrap()
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap()
+            .searcher();
+        let _ = searcher.segment_reader(0).inverted_index(body).unwrap();
+        let _ = searcher
+            .segment_reader(0)
+            .inverted_index(raw_field)
+            .unwrap();
+        let _ = debug_directory.drain_read_operations().count();
+
+        let predicate_cache = SearcherContext::for_test().predicate_cache.clone();
+        let lowercased_warmup = WarmupInfo {
+            automatons_grouped_by_field: HashMap::from([(
+                body,
+                HashMap::from([(
+                    Automaton::Regex(None, "(?i)conn.*".to_string()),
+                    quickwit_doc_mapper::AutomatonWarmup::cache_hits(HashSet::from([
+                        "lower-key".to_string()
+                    ])),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        let hits = warm_up_automatons(
+            &searcher,
+            &lowercased_warmup,
+            predicate_cache.clone(),
+            "split",
+            Priority::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits["lower-key"].1.size_hint(), 1);
+        let term_bytes_read: usize = debug_directory
+            .drain_read_operations()
+            .filter(|op| op.path.extension() == Some(std::ffi::OsStr::new("term")))
+            .map(|op| op.num_bytes)
+            .sum();
+        // Only the single ~4 KiB SSTable block containing "connection_established" should be read,
+        // NOT the `('9'..'a')` boundary block or the intermediate `'aaaa_*'` / `'bbbb_*'` blocks.
+        assert!(
+            term_bytes_read < 8_192,
+            "expected < 8 KiB .term read on lowercased field, got {term_bytes_read} bytes"
+        );
+
+        // Conversely, on a `raw` (non-lowercasing) field, `(?i)conn.*` MUST still match
+        // `"CONN_RAW"`.
+        let raw_warmup = WarmupInfo {
+            automatons_grouped_by_field: HashMap::from([(
+                raw_field,
+                HashMap::from([(
+                    Automaton::Regex(None, "(?i)conn.*".to_string()),
+                    quickwit_doc_mapper::AutomatonWarmup::cache_hits(HashSet::from([
+                        "raw-key".to_string()
+                    ])),
+                )]),
+            )]),
+            ..Default::default()
+        };
+        let raw_hits = warm_up_automatons(
+            &searcher,
+            &raw_warmup,
+            predicate_cache,
+            "split",
+            Priority::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_hits["raw-key"].1.size_hint(), 1);
     }
 
     fn nz(n: usize) -> std::num::NonZeroUsize {

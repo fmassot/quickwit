@@ -61,6 +61,15 @@ impl AsciiLiteralDfa {
     /// Compiles `pattern` into an [`AsciiLiteralDfa`] if it is a supported simple ASCII wildcard
     /// regex, or returns `None` so callers fall back to `tantivy_fst::Regex`.
     pub fn try_from_regex(pattern: &str) -> Option<Self> {
+        Self::try_from_regex_with_options(pattern, false)
+    }
+
+    /// Like [`Self::try_from_regex`], additionally rejecting ASCII uppercase bytes
+    /// (`b'A'..=b'Z'`) when `reject_ascii_uppercase` is `true` (for lowercased fields).
+    pub fn try_from_regex_with_options(
+        pattern: &str,
+        reject_ascii_uppercase: bool,
+    ) -> Option<Self> {
         let (case_insensitive, dot_matches_new_line, body) = parse_leading_flags(pattern)?;
         let (has_leading_star, rest) = match body.strip_prefix(".*") {
             Some(stripped) => (true, stripped),
@@ -128,6 +137,7 @@ impl AsciiLiteralDfa {
             mode,
             case_insensitive,
             dot_matches_new_line,
+            reject_ascii_uppercase,
         ))
     }
 
@@ -136,6 +146,7 @@ impl AsciiLiteralDfa {
         mode: MatchMode,
         case_insensitive: bool,
         dot_matches_new_line: bool,
+        reject_ascii_uppercase: bool,
     ) -> Self {
         let literal_len = literal.len();
         let match_state = literal_len as u8;
@@ -186,6 +197,11 @@ impl AsciiLiteralDfa {
                 row[b'\n' as usize] = dead_state;
             }
         }
+        if reject_ascii_uppercase {
+            for row in &mut table[..=literal_len] {
+                row[b'A' as usize..=b'Z' as usize].fill(dead_state);
+            }
+        }
         table[dead_state as usize].fill(dead_state);
 
         let (sticky_from, non_ascii_reset) = match mode {
@@ -193,8 +209,9 @@ impl AsciiLiteralDfa {
             MatchMode::Suffix => (dead_state, 0),
             MatchMode::Substring => (match_state, 0),
         };
-        let always_match_on_accept =
-            dot_matches_new_line && matches!(mode, MatchMode::Prefix | MatchMode::Substring);
+        let always_match_on_accept = !reject_ascii_uppercase
+            && dot_matches_new_line
+            && matches!(mode, MatchMode::Prefix | MatchMode::Substring);
 
         Self {
             table: Arc::from(table),
@@ -317,83 +334,29 @@ mod tests {
     #[test]
     fn test_matches_tantivy_fst_regex_across_patterns_and_inputs() {
         let patterns = [
-            "conn.*",
-            "(?i)conn.*",
-            "(?s)conn.*",
-            "(?is)conn.*",
-            ".*tion",
-            "(?i).*tion",
-            "(?s).*tion",
-            "(?si).*tion",
-            ".*nnec.*",
-            "(?i).*nnec.*",
-            "(?s).*nnec.*",
-            "(?is).*nnec.*",
-            ".*a",
-            ".*a.*",
-            "a.*",
-            ".*aa",
-            ".*aabaa",
-            "(?i).*aabaa.*",
-            ".*sk",
-            ".*foo\\.bar.*",
-            ".*foo\\\\.*",
-            "foo\\-bar.*",
-            "123.*",
+            "conn.*", "(?i)conn.*", "(?s)conn.*", "(?is)conn.*", ".*tion", "(?i).*tion",
+            "(?s).*tion", "(?si).*tion", ".*nnec.*", "(?i).*nnec.*", "(?s).*nnec.*",
+            "(?is).*nnec.*", ".*a", ".*a.*", "a.*", ".*aa", ".*aabaa", "(?i).*aabaa.*", ".*sk",
+            ".*foo\\.bar.*", ".*foo\\\\.*", "foo\\-bar.*", "123.*",
         ];
         let inputs = [
-            "",
-            "a",
-            "aa",
-            "aaa",
-            "aab",
-            "aabaa",
-            "aabaabaa",
-            "aabaab",
-            "AABAABAA",
-            "conn",
-            "connection",
-            "CONNection",
-            "xconnection",
-            "tion",
-            "TION",
-            "connection",
-            "attention",
-            "tionx",
-            "nnec",
-            "nnnec",
-            "nnennec",
-            "NNEC",
-            "foo.bar",
-            "fooXbar",
-            "foo\\",
-            "foo\\bar",
-            "foo-bar-baz",
-            "sk",
-            "SK",
-            "123",
-            "1234",
-            "conn\nend",
-            "start\ntion",
-            "a\nnnec\nb",
-            "café_tion",
-            "café_nnec_日本語",
-            "conn_日本語",
-            "日本語_conn",
-            "K",
-            "ſ",
+            "", "a", "aa", "aaa", "aab", "aabaa", "aabaabaa", "aabaab", "AABAABAA", "conn",
+            "connection", "CONNection", "xconnection", "tion", "TION", "attention", "tionx",
+            "nnec", "nnnec", "nnennec", "NNEC", "foo.bar", "fooXbar", "foo\\", "foo\\bar",
+            "foo-bar-baz", "sk", "SK", "123", "1234", "conn\nend", "start\ntion", "a\nnnec\nb",
+            "café_tion", "café_nnec_日本語", "conn_日本語", "日本語_conn", "K", "ſ",
         ];
 
         for pattern in patterns {
             let dfa = AsciiLiteralDfa::try_from_regex(pattern)
                 .unwrap_or_else(|| panic!("expected pattern `{pattern}` to compile"));
+            let dfa_lower = AsciiLiteralDfa::try_from_regex_with_options(pattern, true).unwrap();
             let fst_regex = Regex::new(pattern).unwrap();
             for input in inputs {
-                assert_eq!(
-                    eval(&dfa, input),
-                    eval(&fst_regex, input),
-                    "mismatch for pattern `{pattern}` on input `{input:?}`"
-                );
+                let expected = eval(&fst_regex, input);
+                assert_eq!(eval(&dfa, input), expected, "pattern `{pattern}` on `{input:?}`");
+                let has_upper = input.bytes().any(|byte| byte.is_ascii_uppercase());
+                assert_eq!(eval(&dfa_lower, input), expected && !has_upper);
             }
         }
     }

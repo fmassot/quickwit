@@ -21,7 +21,13 @@ use tantivy::schema::{Field, FieldType, Schema as TantivySchema};
 
 use super::regex_query::build_regex_automaton_query;
 use super::{BuildTantivyAst, QueryAst};
+<<<<<<< HEAD
 use crate::query_ast::{BuildTantivyAstContext, TantivyQueryAst};
+=======
+use crate::query_ast::{
+    AutomatonQuery, BuildTantivyAstContext, JsonPathPrefix, RejectAsciiUppercase, TantivyQueryAst,
+};
+>>>>>>> fmassot/perf-lowercased-regex-automaton
 use crate::tokenizers::TokenizerManager;
 use crate::{InvalidQuery, find_field_or_hit_dynamic};
 
@@ -192,7 +198,15 @@ impl BuildTantivyAst for WildcardQuery {
             }
             Err(e) => return Err(e),
         };
-        let query = build_regex_automaton_query(field, path, &regex)
+        let reject_ascii_uppercase = self.case_insensitive
+            && context
+                .tokenizer_manager
+                .field_guarantees_no_ascii_uppercase(context.schema, field)
+            && (!matches!(
+                context.schema.get_field_entry(field).field_type(),
+                FieldType::JsonObject(_)
+            ) || path.as_ref().is_some_and(|prefix| !prefix.is_empty()));
+        let query = build_regex_automaton_query(field, path, &regex, reject_ascii_uppercase)
             .context("failed to parse regex built from wildcard")?;
         Ok(query)
     }

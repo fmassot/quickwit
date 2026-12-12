@@ -55,8 +55,13 @@ pub use phrase_prefix_query::PhrasePrefixQuery;
 pub use query_features::QueryFeatureCounts;
 pub use range_query::RangeQuery;
 pub use regex_extract_eq::get_or_compile_cached_fst_regex;
-pub use regex_query::{AutomatonQuery, JsonPathPrefix, RegexQuery, ResolvedRegex, SharedAutomaton};
-pub use regex_required_bytes::extract_required_bytes_from_regex;
+pub use regex_query::{
+    AutomatonQuery, JsonPathPrefix, RegexQuery, RejectAsciiUppercase, ResolvedRegex,
+    SharedAutomaton,
+};
+pub use regex_required_bytes::{
+    extract_required_bytes_from_regex, extract_required_bytes_from_regex_for_field,
+};
 pub use tantivy_fst::Automaton as FstAutomaton;
 use tantivy_query_ast::TantivyQueryAst;
 pub use term_query::TermQuery;

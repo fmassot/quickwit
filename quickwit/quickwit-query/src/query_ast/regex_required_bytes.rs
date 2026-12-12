@@ -24,8 +24,17 @@ use tantivy::termdict::RequiredBytes;
 /// preferred over hex digits (`0..=9`, `a..=f`, `A..=F`) so log dictionaries dominated by hex
 /// trace/span/UUID tokens skip `>99%` of SSTable blocks.
 pub fn extract_required_bytes_from_regex(regex: &str) -> Option<RequiredBytes> {
+    extract_required_bytes_from_regex_for_field(regex, false)
+}
+
+/// Like [`extract_required_bytes_from_regex`], additionally pruning `b'A'..=b'Z'` candidates when
+/// `reject_ascii_uppercase` guarantees no matched field value contains ASCII uppercase bytes.
+pub fn extract_required_bytes_from_regex_for_field(
+    regex: &str,
+    reject_ascii_uppercase: bool,
+) -> Option<RequiredBytes> {
     let hir = regex_syntax::Parser::new().parse(regex).ok()?;
-    required_bytes_from_hir(&hir)
+    required_bytes_from_hir(&hir, reject_ascii_uppercase)
 }
 
 fn selectivity_score(required: RequiredBytes) -> (bool, u8) {
@@ -47,7 +56,8 @@ fn required_bytes_as_array(required: RequiredBytes) -> ([u8; 3], usize) {
     }
 }
 
-fn required_bytes_from_hir(hir: &Hir) -> Option<RequiredBytes> {
+fn required_bytes_from_hir(hir: &Hir, reject_ascii_uppercase: bool) -> Option<RequiredBytes> {
+    let max_range_span: u32 = if reject_ascii_uppercase { 3 + 26 } else { 3 };
     match hir.kind() {
         HirKind::Empty | HirKind::Look(_) => None,
         HirKind::Literal(Literal(bytes)) => bytes
@@ -59,10 +69,13 @@ fn required_bytes_from_hir(hir: &Hir) -> Option<RequiredBytes> {
             let mut collected = [0u8; 3];
             let mut count = 0usize;
             for range in byte_class.ranges() {
-                if range.end() - range.start() >= 3 {
+                if u32::from(range.end() - range.start()) >= max_range_span {
                     return None;
                 }
                 for byte in range.start()..=range.end() {
+                    if reject_ascii_uppercase && byte.is_ascii_uppercase() {
+                        continue;
+                    }
                     if !collected[..count].contains(&byte) {
                         if count == 3 {
                             return None;
@@ -78,10 +91,13 @@ fn required_bytes_from_hir(hir: &Hir) -> Option<RequiredBytes> {
             let mut collected = [0u8; 3];
             let mut count = 0usize;
             for range in unicode_class.ranges() {
-                if (range.end() as u32) - (range.start() as u32) >= 3 {
+                if (range.end() as u32) - (range.start() as u32) >= max_range_span {
                     return None;
                 }
                 for ch in range.start()..=range.end() {
+                    if reject_ascii_uppercase && ch.is_ascii_uppercase() {
+                        continue;
+                    }
                     let mut utf8_buf = [0u8; 4];
                     // Every occurrence of `ch` in UTF-8 begins with `utf8_buf[0]`, so any string
                     // containing `ch` must contain `utf8_buf[0]`.
@@ -97,17 +113,17 @@ fn required_bytes_from_hir(hir: &Hir) -> Option<RequiredBytes> {
             }
             RequiredBytes::from_slice(&collected[..count])
         }
-        HirKind::Capture(capture) => required_bytes_from_hir(&capture.sub),
+        HirKind::Capture(capture) => required_bytes_from_hir(&capture.sub, reject_ascii_uppercase),
         HirKind::Repetition(repetition) => {
             if repetition.min >= 1 {
-                required_bytes_from_hir(&repetition.sub)
+                required_bytes_from_hir(&repetition.sub, reject_ascii_uppercase)
             } else {
                 None
             }
         }
         HirKind::Concat(subs) => subs
             .iter()
-            .filter_map(required_bytes_from_hir)
+            .filter_map(|sub| required_bytes_from_hir(sub, reject_ascii_uppercase))
             .max_by_key(|&candidate| selectivity_score(candidate)),
         HirKind::Alternation(branches) => {
             if branches.is_empty() {
@@ -116,7 +132,7 @@ fn required_bytes_from_hir(hir: &Hir) -> Option<RequiredBytes> {
             let mut union_bytes = [0u8; 3];
             let mut union_len = 0usize;
             for branch in branches {
-                let branch_req = required_bytes_from_hir(branch)?;
+                let branch_req = required_bytes_from_hir(branch, reject_ascii_uppercase)?;
                 let (branch_bytes, branch_len) = required_bytes_as_array(branch_req);
                 for &byte in &branch_bytes[..branch_len] {
                     if !union_bytes[..union_len].contains(&byte) {
@@ -137,7 +153,7 @@ fn required_bytes_from_hir(hir: &Hir) -> Option<RequiredBytes> {
 mod tests {
     use tantivy::termdict::RequiredBytes;
 
-    use super::extract_required_bytes_from_regex;
+    use super::{extract_required_bytes_from_regex, extract_required_bytes_from_regex_for_field};
 
     #[test]
     fn test_extract_required_bytes_prefers_non_hex() {
@@ -164,10 +180,18 @@ mod tests {
             extract_required_bytes_from_regex("(?i)c.che"),
             Some(RequiredBytes::Two(b'H', b'h'))
         );
+        assert_eq!(
+            extract_required_bytes_from_regex_for_field("(?i)c.che", true),
+            Some(RequiredBytes::One(b'h'))
+        );
         // Unicode case folding of 's' includes 'S', 's', and '\u{017F}' ('ſ', UTF-8 0xC5 0xBF).
         assert_eq!(
             extract_required_bytes_from_regex("(?i).*s.*"),
             Some(RequiredBytes::Three(b'S', b's', 0xC5))
+        );
+        assert_eq!(
+            extract_required_bytes_from_regex_for_field("(?i).*s.*", true),
+            Some(RequiredBytes::Two(b's', 0xC5))
         );
         // Unicode case folding of 'k' includes 'K', 'k', and '\u{212A}' ('K', UTF-8 0xE2 0x84
         // 0xAA).
