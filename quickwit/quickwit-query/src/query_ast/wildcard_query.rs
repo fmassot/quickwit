@@ -13,15 +13,15 @@
 // limitations under the License.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use tantivy::Term;
 use tantivy::schema::{Field, FieldType, Schema as TantivySchema};
 
+use super::regex_query::build_regex_automaton_query;
 use super::{BuildTantivyAst, QueryAst};
-use crate::query_ast::{AutomatonQuery, BuildTantivyAstContext, JsonPathPrefix, TantivyQueryAst};
+use crate::query_ast::{BuildTantivyAstContext, TantivyQueryAst};
 use crate::tokenizers::TokenizerManager;
 use crate::{InvalidQuery, find_field_or_hit_dynamic};
 
@@ -192,17 +192,9 @@ impl BuildTantivyAst for WildcardQuery {
             }
             Err(e) => return Err(e),
         };
-        let regex =
-            tantivy_fst::Regex::new(&regex).context("failed to parse regex built from wildcard")?;
-        let regex_automaton_with_path = JsonPathPrefix {
-            prefix: path.unwrap_or_default(),
-            automaton: regex.into(),
-        };
-        let regex_query_with_path = AutomatonQuery {
-            field,
-            automaton: Arc::new(regex_automaton_with_path),
-        };
-        Ok(regex_query_with_path.into())
+        let query = build_regex_automaton_query(field, path, &regex)
+            .context("failed to parse regex built from wildcard")?;
+        Ok(query)
     }
 }
 
