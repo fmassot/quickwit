@@ -39,6 +39,7 @@ mod scroll_context;
 mod search_job_placer;
 mod search_response_rest;
 mod service;
+mod single_bucket_histogram;
 pub(crate) mod top_k_collector;
 
 mod metrics;
