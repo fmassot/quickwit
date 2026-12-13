@@ -569,6 +569,24 @@ impl Storage for BundleStorage {
             .await
     }
 
+    fn supports_random_multi_range_reads(&self) -> bool {
+        self.storage.supports_random_multi_range_reads()
+    }
+
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> StorageResult<Vec<OwnedBytes>> {
+        let mut bundle_ranges = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            bundle_ranges.push(self.bundle_range(path, range.clone())?);
+        }
+        self.storage
+            .get_multi_slices(&self.bundle_filepath, &bundle_ranges)
+            .await
+    }
+
     async fn get_all(&self, path: &Path) -> crate::StorageResult<OwnedBytes> {
         let file_range = self.file_range(path)?;
         self.storage

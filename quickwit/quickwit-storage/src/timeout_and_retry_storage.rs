@@ -189,6 +189,27 @@ impl Storage for TimeoutAndRetryStorage {
         .await
     }
 
+    fn supports_random_multi_range_reads(&self) -> bool {
+        self.underlying.supports_random_multi_range_reads()
+    }
+
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> StorageResult<Vec<OwnedBytes>> {
+        let total_bytes: usize = ranges.iter().map(Range::len).sum();
+        let mut ranges_owned = ranges.to_vec();
+        self.retry_with_timeout(
+            path,
+            total_bytes,
+            total_bytes,
+            &mut ranges_owned,
+            |storage, path, ranges_state| storage.get_multi_slices(path, ranges_state),
+        )
+        .await
+    }
+
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
         self.underlying.get_all(path).await
     }

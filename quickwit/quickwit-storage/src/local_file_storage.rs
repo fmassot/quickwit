@@ -181,6 +181,18 @@ fn delete_all_dirs_if_empty<'a>(
     .boxed()
 }
 
+/// Maximum byte gap bridged into a single `pread` window during
+/// [`LocalFileStorage::get_multi_slices`].
+///
+/// Bridging up to two 4 KiB OS pages avoids issuing separate syscalls for page-adjacent postings,
+/// dictionary, or columnar blocks while skipping larger gaps that remote object-storage coalescing
+/// (`4 MiB`) would otherwise read from disk and discard.
+const LOCAL_MULTI_SLICE_MAX_GAP_BYTES: usize = 8 * 1024;
+
+/// Maximum coalesced `pread` window size when merging nearby ranges in
+/// [`LocalFileStorage::get_multi_slices`].
+const LOCAL_MULTI_SLICE_MAX_WINDOW_BYTES: usize = 512 * 1024;
+
 /// Advises the Linux page cache not to perform speculative 128 KiB sequential readahead beyond
 /// the exact byte range requested by positional slice reads (`pread`).
 ///
@@ -296,6 +308,114 @@ fn read_up_to_from_file_offset(
     }
     buffer.truncate(total_read);
     Ok(buffer)
+}
+
+#[cfg(unix)]
+fn read_window_at_unix(
+    file: &std::fs::File,
+    start_offset: u64,
+    window_len: usize,
+) -> std::io::Result<OwnedBytes> {
+    use std::os::unix::fs::FileExt;
+
+    let _in_flight_guards = object_storage_get_slice_in_flight_guards(window_len);
+    let mut window_buf: Vec<u8> = Vec::with_capacity(window_len);
+    // SAFETY: `read_exact_at` initializes all `window_len` bytes or returns an error before
+    // `window_buf` is wrapped in `OwnedBytes`.
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        window_buf.set_len(window_len);
+    }
+    file.read_exact_at(&mut window_buf, start_offset)?;
+    Ok(OwnedBytes::new(window_buf))
+}
+
+#[cfg(not(unix))]
+fn read_window_at_non_unix(
+    file: &mut std::fs::File,
+    start_offset: u64,
+    window_len: usize,
+) -> std::io::Result<OwnedBytes> {
+    use std::io::{Read, Seek};
+
+    let _in_flight_guards = object_storage_get_slice_in_flight_guards(window_len);
+    let mut window_buf: Vec<u8> = Vec::with_capacity(window_len);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        window_buf.set_len(window_len);
+    }
+    file.seek(SeekFrom::Start(start_offset))?;
+    file.read_exact(&mut window_buf)?;
+    Ok(OwnedBytes::new(window_buf))
+}
+
+fn read_multi_slices_blocking(
+    random_access_files: &QuickCache<PathBuf, Arc<std::fs::File>>,
+    full_path: &Path,
+    ranges: &[Range<usize>],
+) -> std::io::Result<Vec<OwnedBytes>> {
+    if ranges.iter().all(Range::is_empty) {
+        return Ok(vec![OwnedBytes::empty(); ranges.len()]);
+    }
+    #[cfg(unix)]
+    let file = open_random_access_file(random_access_files, full_path)?;
+    #[cfg(not(unix))]
+    let mut file = {
+        let _ = random_access_files;
+        std::fs::File::open(full_path)?
+    };
+
+    let mut output: Vec<OwnedBytes> = vec![OwnedBytes::empty(); ranges.len()];
+    let mut cursor = 0usize;
+    while cursor < ranges.len() {
+        if ranges[cursor].is_empty() {
+            cursor += 1;
+            continue;
+        }
+        let window_start = ranges[cursor].start;
+        let mut window_end = ranges[cursor].end;
+        let group_start = cursor;
+        cursor += 1;
+
+        while cursor < ranges.len() {
+            let candidate = &ranges[cursor];
+            if candidate.is_empty() {
+                cursor += 1;
+                continue;
+            }
+            if candidate.start >= window_start && candidate.end <= window_end {
+                cursor += 1;
+                continue;
+            }
+            if let Some(gap) = candidate.start.checked_sub(window_end)
+                && gap <= LOCAL_MULTI_SLICE_MAX_GAP_BYTES
+                && candidate.end - window_start <= LOCAL_MULTI_SLICE_MAX_WINDOW_BYTES
+            {
+                window_end = candidate.end;
+                cursor += 1;
+                continue;
+            }
+            break;
+        }
+
+        #[cfg(unix)]
+        let window_bytes =
+            read_window_at_unix(&file, window_start as u64, window_end - window_start)?;
+        #[cfg(not(unix))]
+        let window_bytes =
+            read_window_at_non_unix(&mut file, window_start as u64, window_end - window_start)?;
+
+        for (slot, req_range) in output[group_start..cursor]
+            .iter_mut()
+            .zip(&ranges[group_start..cursor])
+        {
+            if !req_range.is_empty() {
+                *slot = window_bytes
+                    .slice((req_range.start - window_start)..(req_range.end - window_start));
+            }
+        }
+    }
+    Ok(output)
 }
 #[async_trait]
 impl Storage for LocalFileStorage {
@@ -483,6 +603,40 @@ impl Storage for LocalFileStorage {
         .await
         .map_err(|_| {
             StorageErrorKind::Internal.with_error(anyhow::anyhow!("opening file stream panicked"))
+        })?
+    }
+
+    fn supports_random_multi_range_reads(&self) -> bool {
+        true
+    }
+
+    #[tracing::instrument(
+        name = "storage.local_file.get_multi_slices",
+        skip(self, ranges),
+        fields(num_ranges = ranges.len()),
+        level = "debug"
+    )]
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> StorageResult<Vec<OwnedBytes>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let full_path = self.full_path(path)?;
+        let ranges_owned = ranges.to_vec();
+        let random_access_files = self.random_access_files.clone();
+        tokio::task::spawn_blocking(move || {
+            Ok(read_multi_slices_blocking(
+                &random_access_files,
+                &full_path,
+                &ranges_owned,
+            )?)
+        })
+        .await
+        .map_err(|_| {
+            StorageErrorKind::Internal.with_error(anyhow::anyhow!("reading multi slices panicked"))
         })?
     }
 
@@ -881,6 +1035,36 @@ mod tests {
             .expect_err("deleted file must fail");
         assert_eq!(missing_err.kind(), StorageErrorKind::NotFound);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_file_storage_get_multi_slices_skips_large_gaps() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let uri = Uri::from_str(&format!("{}", temp_dir.path().display())).unwrap();
+        let storage = LocalFileStorage::from_uri(&uri)?;
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|idx| (idx % 251) as u8).collect();
+        storage
+            .put(Path::new("multi.bin"), Box::new(payload.clone()))
+            .await?;
+
+        let requested = [10..26, 40..64, 45..55, 50..50, 80_000..80_032, 4..12];
+        let slices = storage
+            .get_multi_slices(Path::new("multi.bin"), &requested)
+            .await?;
+        assert_eq!(slices.len(), requested.len());
+        for (slice, range) in slices.iter().zip(&requested) {
+            assert_eq!(slice.as_slice(), &payload[range.clone()]);
+        }
+
+        let eof_err = storage
+            .get_multi_slices(
+                Path::new("multi.bin"),
+                &[0..4, payload.len()..payload.len() + 4],
+            )
+            .await
+            .expect_err("out-of-bounds range must fail");
+        assert_eq!(eof_err.kind(), StorageErrorKind::Io);
         Ok(())
     }
 }
