@@ -235,7 +235,8 @@ impl BuildTantivyAst for RegexQuery {
             ) || resolved
                 .json_path
                 .as_ref()
-                .is_some_and(|prefix| !prefix.is_empty()));
+                .map(|prefix| !prefix.is_empty())
+                .unwrap_or(false));
         let query = build_regex_automaton_query(
             resolved.field,
             resolved.json_path,

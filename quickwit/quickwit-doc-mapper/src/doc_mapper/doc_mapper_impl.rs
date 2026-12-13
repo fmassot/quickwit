@@ -236,11 +236,13 @@ impl TryFrom<DocMapperBuilder> for DocMapper {
                 .iter()
                 .rposition(|filter| matches!(filter, crate::TokenFilterType::LowerCaser));
             let does_lowercasing = last_lowercaser_pos.is_some();
-            let guarantees_no_ascii_uppercase = last_lowercaser_pos.is_some_and(|pos| {
-                !tokenizer_config_entry.config.filters[pos + 1..]
-                    .iter()
-                    .any(|filter| matches!(filter, crate::TokenFilterType::AsciiFolding))
-            });
+            let guarantees_no_ascii_uppercase = last_lowercaser_pos
+                .map(|pos| {
+                    !tokenizer_config_entry.config.filters[pos + 1..]
+                        .iter()
+                        .any(|filter| matches!(filter, crate::TokenFilterType::AsciiFolding))
+                })
+                .unwrap_or(false);
             tokenizer_manager.register_with_ascii_uppercase_guarantee(
                 &tokenizer_config_entry.name,
                 tokenizer,

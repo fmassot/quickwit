@@ -326,6 +326,7 @@ pub(crate) enum WarmupOutcome {
 ///
 /// Returns [`WarmupOutcome::NoMatches`] when a required term proves the split empty,
 /// or [`WarmupOutcome::Ready`] with any prepared hitsets to retain in the executable query.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn warmup(
     searcher: &Searcher,
     warmup_info: &WarmupInfo,

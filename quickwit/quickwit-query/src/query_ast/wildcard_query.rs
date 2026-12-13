@@ -199,7 +199,10 @@ impl BuildTantivyAst for WildcardQuery {
             && (!matches!(
                 context.schema.get_field_entry(field).field_type(),
                 FieldType::JsonObject(_)
-            ) || path.as_ref().is_some_and(|prefix| !prefix.is_empty()));
+            ) || path
+                .as_ref()
+                .map(|prefix| !prefix.is_empty())
+                .unwrap_or(false));
         let query = build_regex_automaton_query(field, path, &regex, reject_ascii_uppercase)
             .context("failed to parse regex built from wildcard")?;
         Ok(query)
