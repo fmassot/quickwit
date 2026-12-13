@@ -43,7 +43,10 @@
 //! policy, unless `QW_DISABLE_DOCS_CLUSTERING=true`. Deployments should configure it only on
 //! indexers whose workloads are intended to use document clustering.
 //!
-//! [`Fingerprinter`] computes one hash for each configured fingerprint policy:
+//! [`Fingerprinter`] computes one hash for each configured fingerprint policy, while optional
+//! `time_bucket` policies partition documents into chronological buckets of the index timestamp
+//! field (and order leaf clusters monotonically by timestamp so `BlockwiseLinear` fast-field blocks
+//! compress tightly while preserving template locality within each time bucket):
 //!
 //! 1. A structure policy hashes the sorted set of leaf JSON paths, excluding configured paths.
 //! 2. Raw and tokenized policies hash configured JSON values and tokenized string signatures.

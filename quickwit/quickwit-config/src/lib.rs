@@ -41,6 +41,7 @@ mod templating;
 
 pub use docs_clustering::{
     ClusteringMethod, ClusteringPolicy, DocsClusteringConfig, FingerprintPolicy, JsonPath,
+    TimeBucketOrder, TimeBucketPolicy,
 };
 // We export that one for backward compatibility.
 // See #2048

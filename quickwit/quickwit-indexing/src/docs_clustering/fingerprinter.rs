@@ -114,6 +114,7 @@ impl Fingerprinter {
                 ClusteringPolicy::Fingerprint { fingerprint } => {
                     policies.push(fingerprint.clone());
                 }
+                ClusteringPolicy::TimeBucket { .. } => {}
             }
         }
 
