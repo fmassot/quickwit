@@ -21,7 +21,9 @@ use tantivy::Term;
 use tantivy::schema::{Field, FieldType, Schema as TantivySchema};
 
 use super::{BuildTantivyAst, QueryAst};
-use crate::query_ast::{AutomatonQuery, BuildTantivyAstContext, JsonPathPrefix, TantivyQueryAst};
+use crate::query_ast::{
+    AutomatonQuery, BuildTantivyAstContext, JsonPathPrefix, RejectAsciiUppercase, TantivyQueryAst,
+};
 use crate::tokenizers::TokenizerManager;
 use crate::{InvalidQuery, find_field_or_hit_dynamic};
 
@@ -192,17 +194,42 @@ impl BuildTantivyAst for WildcardQuery {
             }
             Err(e) => return Err(e),
         };
-        let regex =
-            tantivy_fst::Regex::new(&regex).context("failed to parse regex built from wildcard")?;
-        let regex_automaton_with_path = JsonPathPrefix {
-            prefix: path.unwrap_or_default(),
-            automaton: regex.into(),
-        };
-        let regex_query_with_path = AutomatonQuery {
-            field,
-            automaton: Arc::new(regex_automaton_with_path),
-        };
-        Ok(regex_query_with_path.into())
+        let regex = Arc::new(
+            tantivy_fst::Regex::new(&regex).context("failed to parse regex built from wildcard")?,
+        );
+        let reject_ascii_uppercase = self.case_insensitive
+            && context
+                .tokenizer_manager
+                .field_guarantees_no_ascii_uppercase(context.schema, field)
+            && (!matches!(
+                context.schema.get_field_entry(field).field_type(),
+                FieldType::JsonObject(_)
+            ) || path
+                .as_ref()
+                .map(|prefix| !prefix.is_empty())
+                .unwrap_or(false));
+        let prefix = path.unwrap_or_default();
+        if reject_ascii_uppercase {
+            let regex_automaton_with_path = JsonPathPrefix {
+                prefix,
+                automaton: Arc::new(RejectAsciiUppercase(regex)),
+            };
+            Ok(AutomatonQuery {
+                field,
+                automaton: Arc::new(regex_automaton_with_path),
+            }
+            .into())
+        } else {
+            let regex_automaton_with_path = JsonPathPrefix {
+                prefix,
+                automaton: regex,
+            };
+            Ok(AutomatonQuery {
+                field,
+                automaton: Arc::new(regex_automaton_with_path),
+            }
+            .into())
+        }
     }
 }
 
