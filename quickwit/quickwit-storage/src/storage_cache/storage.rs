@@ -158,6 +158,53 @@ impl Storage for FeuerStorage {
         self.inner.get_slice_stream(path, range).await
     }
 
+    fn supports_random_multi_range_reads(&self) -> bool {
+        self.inner.supports_random_multi_range_reads()
+    }
+
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> StorageResult<Vec<OwnedBytes>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let object_uri = self
+            .inner
+            .uri()
+            .join(path)
+            .map_err(|error| StorageErrorKind::Internal.with_error(error))?
+            .into_string();
+        let mut results: Vec<Option<OwnedBytes>> = Vec::with_capacity(ranges.len());
+        let mut miss_indices: Vec<usize> = Vec::new();
+        let mut miss_ranges: Vec<Range<usize>> = Vec::new();
+        for (idx, range) in ranges.iter().enumerate() {
+            if range.is_empty() {
+                results.push(Some(OwnedBytes::empty()));
+                continue;
+            }
+            let cache_key = split_slice_key(&object_uri, range);
+            if let Some(bytes) = self.cache.get(&cache_key).await {
+                results.push(Some(into_owned_bytes(bytes)));
+            } else {
+                results.push(None);
+                miss_indices.push(idx);
+                miss_ranges.push(range.clone());
+            }
+        }
+        if !miss_ranges.is_empty() {
+            let fetched = self.inner.get_multi_slices(path, &miss_ranges).await?;
+            for (idx, slice) in miss_indices.into_iter().zip(fetched) {
+                results[idx] = Some(slice);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|entry| entry.expect("every range resolved from cache or storage"))
+            .collect())
+    }
+
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
         self.inner.get_all(path).await
     }

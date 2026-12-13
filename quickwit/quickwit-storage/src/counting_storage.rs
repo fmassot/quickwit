@@ -186,6 +186,39 @@ impl Storage for CountingStorage {
         Ok(stream)
     }
 
+    fn supports_random_multi_range_reads(&self) -> bool {
+        self.inner.supports_random_multi_range_reads()
+    }
+
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> StorageResult<Vec<OwnedBytes>> {
+        // Charge the same number of 4 MiB-coalesced logical requests that remote `stream_ranges`
+        // would issue so `max_num_read_requests` protects local and remote storage consistently,
+        // while recording only the actual payload bytes read.
+        const LOGICAL_COALESCE_GAP_BYTES: usize = 4 * 1024 * 1024;
+        let mut previous_end: Option<usize> = None;
+        for range in ranges {
+            let starts_new_logical_request = match previous_end {
+                None => true,
+                Some(end) => match range.start.checked_sub(end) {
+                    Some(gap) => gap > LOGICAL_COALESCE_GAP_BYTES,
+                    None => true,
+                },
+            };
+            if starts_new_logical_request {
+                self.start_read_request(path)?;
+            }
+            previous_end = Some(range.end);
+        }
+        let slices = self.inner.get_multi_slices(path, ranges).await?;
+        let total_bytes: u64 = slices.iter().map(|slice| slice.len() as u64).sum();
+        self.counters.record_read(total_bytes);
+        Ok(slices)
+    }
+
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
         self.start_read_request(path)?;
         let bytes = self.inner.get_all(path).await?;

@@ -118,6 +118,18 @@ impl<T: Storage> Storage for DebouncedStorage<T> {
             .await
     }
 
+    fn supports_random_multi_range_reads(&self) -> bool {
+        self.underlying.supports_random_multi_range_reads()
+    }
+
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> StorageResult<Vec<OwnedBytes>> {
+        self.underlying.get_multi_slices(path, ranges).await
+    }
+
     async fn delete(&self, path: &Path) -> StorageResult<()> {
         self.underlying.delete(path).await
     }

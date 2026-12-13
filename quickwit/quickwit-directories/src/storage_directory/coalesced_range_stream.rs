@@ -28,6 +28,10 @@ const MAX_GAP_BYTES_ENV_KEY: &str = "QW_RANGE_COALESCE_MAX_GAP_BYTES";
 // Yield after coalescing this many ranges so Tokio workers stay responsive and observe
 // cancellation on large range lists.
 const COALESCE_YIELD_INTERVAL: usize = 4_096;
+// Batch bounds when streaming scattered ranges from a random-access local backend via
+// `Storage::get_multi_slices`, keeping latency to first range low and cancellation prompt.
+const RANDOM_MULTI_SLICE_BATCH_MAX_RANGES: usize = 256;
+const RANDOM_MULTI_SLICE_BATCH_MAX_BYTES: usize = 1024 * 1024;
 
 fn max_gap_bytes() -> usize {
     quickwit_common::get_from_env_cached!(
@@ -36,6 +40,12 @@ fn max_gap_bytes() -> usize {
         DEFAULT_MAX_GAP_BYTES,
         false
     )
+}
+
+fn has_custom_max_gap_bytes_override() -> bool {
+    static HAS_OVERRIDE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(MAX_GAP_BYTES_ENV_KEY).is_some());
+    *HAS_OVERRIDE
 }
 
 /// Delta-encoded `(gap, len)` `VInt` pairs for one download.
@@ -100,6 +110,9 @@ pub(super) fn download_ranges<'a>(
     path: &'a Path,
     ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
 ) -> BoxStream<'a, io::Result<OwnedBytes>> {
+    if !has_custom_max_gap_bytes_override() && storage.supports_random_multi_range_reads() {
+        return download_ranges_random_access(storage, path, ranges);
+    }
     futures::stream::try_unfold(ranges.peekable(), move |mut ranges| async move {
         let Some((download_range, encoded_ranges)) = coalesce_ranges(&mut ranges).await else {
             return io::Result::Ok(None);
@@ -136,6 +149,44 @@ pub(super) fn download_ranges<'a>(
     .boxed()
 }
 
+fn download_ranges_random_access<'a>(
+    storage: &'a dyn Storage,
+    path: &'a Path,
+    ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
+) -> BoxStream<'a, io::Result<OwnedBytes>> {
+    futures::stream::try_unfold(ranges.peekable(), move |mut ranges| async move {
+        let first_range = match ranges.next() {
+            Some(range) => range,
+            None => return io::Result::Ok(None),
+        };
+        let mut batch_bytes = first_range.len();
+        let mut batch_ranges = Vec::with_capacity(RANDOM_MULTI_SLICE_BATCH_MAX_RANGES.min(32));
+        batch_ranges.push(first_range);
+
+        while batch_ranges.len() < RANDOM_MULTI_SLICE_BATCH_MAX_RANGES
+            && batch_bytes < RANDOM_MULTI_SLICE_BATCH_MAX_BYTES
+        {
+            let Some(next_range) = ranges.peek() else {
+                break;
+            };
+            if batch_bytes + next_range.len() > RANDOM_MULTI_SLICE_BATCH_MAX_BYTES {
+                break;
+            }
+            let next_range = ranges.next().expect("peeked range exists");
+            batch_bytes += next_range.len();
+            batch_ranges.push(next_range);
+        }
+
+        let slices = storage.get_multi_slices(path, &batch_ranges).await?;
+        Ok(Some((
+            futures::stream::iter(slices.into_iter().map(Ok)),
+            ranges,
+        )))
+    })
+    .try_flatten()
+    .boxed()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -146,11 +197,19 @@ mod tests {
 
     use super::*;
 
+    fn mock_remote_storage() -> MockStorage {
+        let mut storage = MockStorage::default();
+        storage
+            .expect_supports_random_multi_range_reads()
+            .return_const(false);
+        storage
+    }
+
     #[tokio::test]
     async fn emits_in_order_across_gaps_and_overlaps() {
         let content = b"0123456789abcdef";
         let mut expected_downloads = [3..11, 8..11, 1..3].into_iter();
-        let mut storage = MockStorage::default();
+        let mut storage = mock_remote_storage();
         storage
             .expect_get_slice_stream()
             .times(3)
@@ -184,7 +243,7 @@ mod tests {
         let past_gap_limit =
             at_gap_limit.end + max_gap_bytes + 1..at_gap_limit.end + max_gap_bytes + 1 + RANGE_LEN;
         let mut expected_downloads = [0..at_gap_limit.end, past_gap_limit.clone()].into_iter();
-        let mut storage = MockStorage::default();
+        let mut storage = mock_remote_storage();
         storage
             .expect_get_slice_stream()
             .times(2)
@@ -216,7 +275,7 @@ mod tests {
                 pulled_counter.fetch_add(1, Ordering::Relaxed);
             });
         let (reader, mut writer) = tokio::io::duplex(range_len);
-        let mut storage = MockStorage::default();
+        let mut storage = mock_remote_storage();
         storage
             .expect_get_slice_stream()
             .once()
@@ -248,7 +307,7 @@ mod tests {
 
     #[tokio::test]
     async fn propagates_open_and_truncation_errors() {
-        let mut storage = MockStorage::default();
+        let mut storage = mock_remote_storage();
         storage
             .expect_get_slice_stream()
             .times(3)
@@ -277,5 +336,41 @@ mod tests {
             );
             assert!(stream.try_next().await.unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn uses_multi_slices_without_gap_reads_on_random_access_storage() {
+        let mut storage = MockStorage::default();
+        storage
+            .expect_supports_random_multi_range_reads()
+            .return_const(true);
+        storage.expect_get_slice_stream().never();
+        storage
+            .expect_get_multi_slices()
+            .once()
+            .withf(|path, ranges| {
+                path == Path::new("file") && ranges == [0..4, 1_000_000..1_000_004]
+            })
+            .returning(|_, _| {
+                Ok(vec![
+                    OwnedBytes::new(b"head".to_vec()),
+                    OwnedBytes::new(b"tail".to_vec()),
+                ])
+            });
+
+        let mut stream = download_ranges(
+            &storage,
+            Path::new("file"),
+            Box::new([0..4, 1_000_000..1_000_004].into_iter()),
+        );
+        assert_eq!(
+            stream.try_next().await.unwrap().unwrap().as_slice(),
+            b"head"
+        );
+        assert_eq!(
+            stream.try_next().await.unwrap().unwrap().as_slice(),
+            b"tail"
+        );
+        assert!(stream.try_next().await.unwrap().is_none());
     }
 }

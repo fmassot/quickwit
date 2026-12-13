@@ -143,6 +143,32 @@ pub trait Storage: fmt::Debug + Send + Sync + 'static {
         range: Range<usize>,
     ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>>;
 
+    /// Whether [`Storage::get_multi_slices`] can read scattered byte ranges directly (for example
+    /// via positional `pread` on a local filesystem) without paying high per-range object-storage
+    /// round-trip latency or reading multi-megabyte gaps between ranges.
+    fn supports_random_multi_range_reads(&self) -> bool {
+        false
+    }
+
+    /// Reads multiple byte ranges from `path` and returns one [`OwnedBytes`] buffer per entry in
+    /// `ranges`, in the exact input order.
+    ///
+    /// Like [`Storage::get_slice_stream`], cache wrappers may serve already-cached ranges without
+    /// populating persistent caches on misses.
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> StorageResult<Vec<OwnedBytes>> {
+        futures::future::try_join_all(
+            ranges
+                .iter()
+                .cloned()
+                .map(|range| self.get_slice(path, range)),
+        )
+        .await
+    }
+
     /// Downloads the entire content of a "small" file, returns an in memory buffer.
     /// For large files prefer `copy_to_file`.
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes>;
