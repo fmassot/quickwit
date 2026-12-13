@@ -22,6 +22,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt};
+use quick_cache::sync::Cache as QuickCache;
 use quickwit_common::ignore_error_kind;
 use quickwit_common::uri::Uri;
 use quickwit_config::StorageBackend;
@@ -35,11 +36,22 @@ use crate::{
     StorageErrorKind, StorageFactory, StorageResolverError, StorageResult,
 };
 
+/// Maximum number of open read-only file descriptors retained per [`LocalFileStorage`] instance
+/// for positional slice reads (`pread`).
+const RANDOM_ACCESS_FD_CACHE_CAPACITY: usize = 512;
+
 /// File system compatible storage implementation.
+///
+/// # Hidden Contract
+/// Positional slice reads (`get_slice` / `get_slice_into`) cache open read-only file descriptors
+/// on Unix and assume target objects (such as immutable `.split` bundles) are not modified in place
+/// outside this [`LocalFileStorage`] instance. Mutations going through `put`, `delete`,
+/// `bulk_delete`, `move_into`, and `move_out` explicitly evict affected paths from the cache.
 #[derive(Clone)]
 pub struct LocalFileStorage {
     uri: Uri,
     root: PathBuf,
+    random_access_files: Arc<QuickCache<PathBuf, Arc<std::fs::File>>>,
 }
 
 impl fmt::Debug for LocalFileStorage {
@@ -63,6 +75,7 @@ impl LocalFileStorage {
             .map(|root| Self {
                 uri: uri.clone(),
                 root: root.to_path_buf(),
+                random_access_files: Arc::new(QuickCache::new(RANDOM_ACCESS_FD_CACHE_CAPACITY)),
             })
             .ok_or_else(|| {
                 let message = format!("URI `{uri}` is not a valid file URI");
@@ -74,7 +87,8 @@ impl LocalFileStorage {
     /// from here is an external path, and to is an internal path.
     pub async fn move_into(&self, from_external: &Path, to: &Path) -> crate::StorageResult<()> {
         let to_full_path = self.full_path(to)?;
-        tokio::fs::rename(from_external, to_full_path).await?;
+        tokio::fs::rename(from_external, &to_full_path).await?;
+        self.random_access_files.remove(&to_full_path);
         Ok(())
     }
 
@@ -82,13 +96,19 @@ impl LocalFileStorage {
     /// from here is an internal path, and to is an external path.
     pub async fn move_out(&self, from_internal: &Path, to: &Path) -> crate::StorageResult<()> {
         let from_full_path = self.full_path(from_internal)?;
-        tokio::fs::rename(from_full_path, to).await?;
+        tokio::fs::rename(&from_full_path, to).await?;
+        self.random_access_files.remove(&from_full_path);
         Ok(())
     }
 
     async fn delete_single_file(&self, relative_path: &Path) -> StorageResult<()> {
         let full_path = self.full_path(relative_path)?;
-        ignore_error_kind!(ErrorKind::NotFound, tokio::fs::remove_file(full_path).await)?;
+        self.random_access_files.remove(&full_path);
+        ignore_error_kind!(
+            ErrorKind::NotFound,
+            tokio::fs::remove_file(&full_path).await
+        )?;
+        self.random_access_files.remove(&full_path);
         Ok(())
     }
 }
@@ -161,6 +181,76 @@ fn delete_all_dirs_if_empty<'a>(
     .boxed()
 }
 
+/// Advises the Linux page cache not to perform speculative 128 KiB sequential readahead beyond
+/// the exact byte range requested by positional slice reads (`pread`).
+///
+/// Linux's `filemap_read` still submits a single contiguous multi-page read covering the full
+/// `destination.len()` passed to `pread`, while avoiding up to 32x read amplification on small
+/// dictionary, postings, and selective fast-field block reads.
+#[cfg(target_os = "linux")]
+fn advise_random_access(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+
+    const POSIX_FADV_RANDOM: std::ffi::c_int = 1;
+    unsafe extern "C" {
+        fn posix_fadvise64(
+            fd: std::ffi::c_int,
+            offset: i64,
+            len: i64,
+            advice: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    // Best-effort hint: non-regular files or filesystems rejecting `fadvise` still read normally.
+    let _ = unsafe { posix_fadvise64(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM) };
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn advise_random_access(_file: &std::fs::File) {}
+
+#[cfg(unix)]
+fn open_random_access_file(
+    cache: &QuickCache<PathBuf, Arc<std::fs::File>>,
+    full_path: &Path,
+) -> std::io::Result<Arc<std::fs::File>> {
+    if let Some(cached_file) = cache.get(full_path) {
+        return Ok(cached_file);
+    }
+    // Open outside the cache shard lock so a slow metadata fault on one file never stalls reads
+    // on unrelated splits.
+    let file = std::fs::File::open(full_path)?;
+    advise_random_access(&file);
+    let shared_file = Arc::new(file);
+    cache.insert(full_path.to_path_buf(), shared_file.clone());
+    Ok(shared_file)
+}
+
+/// Reads `destination.len()` bytes starting at `start_offset` from `full_path` using a cached
+/// read-only file descriptor and positional `pread` on Unix (or an unshared descriptor with
+/// `seek` + `read_exact` on non-Unix platforms).
+fn read_exact_positional(
+    random_access_files: &QuickCache<PathBuf, Arc<std::fs::File>>,
+    full_path: &Path,
+    start_offset: u64,
+    destination: &mut [u8],
+) -> std::io::Result<()> {
+    let _in_flight_guards = object_storage_get_slice_in_flight_guards(destination.len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let file = open_random_access_file(random_access_files, full_path)?;
+        file.read_exact_at(destination, start_offset)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek};
+        let _ = random_access_files;
+        let mut file = std::fs::File::open(full_path)?;
+        file.seek(SeekFrom::Start(start_offset))?;
+        file.read_exact(destination)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Storage for LocalFileStorage {
     async fn check_connectivity(&self) -> anyhow::Result<()> {
@@ -194,6 +284,7 @@ impl Storage for LocalFileStorage {
         temp_filepath
             .persist(&full_path)
             .map_err(|err| StorageErrorKind::Io.with_error(err))?;
+        self.random_access_files.remove(&full_path);
         // We also need to sync the parent directory to ensure it
         // the file move has been persisted on all file systems.
         tokio::fs::File::open(parent_dir).await?.sync_data().await?;
@@ -214,20 +305,25 @@ impl Storage for LocalFileStorage {
 
     #[tracing::instrument(name = "storage.local_file.get_slice", skip(self), level = "debug")]
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
+        if range.is_empty() {
+            return Ok(OwnedBytes::empty());
+        }
         let full_path = self.full_path(path)?;
+        let random_access_files = self.random_access_files.clone();
         tokio::task::spawn_blocking(move || {
-            use std::io::{Read, Seek};
-            // we run these io in a spawn_blocking so there is no scheduling delay between each
-            // step, as there would be if using tokio async File.
-            let mut file = std::fs::File::open(full_path)?;
-            file.seek(SeekFrom::Start(range.start as u64))?;
-            let _in_flight_guards = object_storage_get_slice_in_flight_guards(range.len());
             let mut content_bytes: Vec<u8> = Vec::with_capacity(range.len());
+            // SAFETY: `read_exact_positional` initializes all `range.len()` bytes or returns an
+            // error before `content_bytes` can be observed.
             #[allow(clippy::uninit_vec)]
             unsafe {
                 content_bytes.set_len(range.len());
             }
-            file.read_exact(&mut content_bytes)?;
+            read_exact_positional(
+                &random_access_files,
+                &full_path,
+                range.start as u64,
+                &mut content_bytes,
+            )?;
             Ok(OwnedBytes::new(content_bytes))
         })
         .await
@@ -242,11 +338,19 @@ impl Storage for LocalFileStorage {
         range: Range<usize>,
         buffer: &mut [u8],
     ) -> StorageResult<()> {
+        if buffer.len() != range.len() {
+            return Err(StorageErrorKind::Internal.with_error(anyhow::anyhow!(
+                "destination buffer length ({}) does not match requested range length ({})",
+                buffer.len(),
+                range.len(),
+            )));
+        }
         if buffer.is_empty() {
             return Ok(());
         }
-        let _in_flight_guards = object_storage_get_slice_in_flight_guards(buffer.len());
-        crate::default_get_slice_into(self, path, range, buffer).await
+        let bytes = self.get_slice(path, range).await?;
+        buffer.copy_from_slice(&bytes);
+        Ok(())
     }
 
     #[tracing::instrument(
@@ -507,6 +611,65 @@ mod tests {
         tokio::fs::create_dir_all(path_root.join("home/foo/bar")).await?;
         delete_all_dirs_if_empty(&path_root.join("home/foo"), Path::new("bar")).await?;
         assert_eq!(path_root.join("home/foo").try_exists().unwrap(), true);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_file_storage_fd_cache_reuse_and_invalidation() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let uri = Uri::from_str(&format!("{}", temp_dir.path().display())).unwrap();
+        let storage = LocalFileStorage::from_uri(&uri)?;
+        let target_path = Path::new("split.bin");
+
+        storage
+            .put(target_path, Box::new(b"0123456789abcdef".to_vec()))
+            .await?;
+        assert_eq!(storage.random_access_files.len(), 0);
+
+        let first = storage.get_slice(target_path, 2..8).await?;
+        assert_eq!(first.as_slice(), b"234567");
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+
+            assert_eq!(storage.random_access_files.len(), 1);
+            let full_path = storage.full_path(target_path)?;
+            let cached_fd_before = storage
+                .random_access_files
+                .get(&full_path)
+                .expect("descriptor cached")
+                .as_raw_fd();
+
+            let mut into_buf = [0u8; 4];
+            storage
+                .get_slice_into(target_path, 10..14, &mut into_buf)
+                .await?;
+            assert_eq!(&into_buf, b"abcd");
+            let cached_fd_after = storage
+                .random_access_files
+                .get(&full_path)
+                .expect("descriptor still cached")
+                .as_raw_fd();
+            assert_eq!(cached_fd_before, cached_fd_after);
+        }
+
+        // Overwriting via `put` must evict the old inode and serve updated bytes.
+        storage
+            .put(target_path, Box::new(b"FEDCBA9876543210".to_vec()))
+            .await?;
+        assert_eq!(storage.random_access_files.len(), 0);
+        let updated = storage.get_slice(target_path, 2..8).await?;
+        assert_eq!(updated.as_slice(), b"DCBA98");
+
+        // Deleting via `delete` must evict the cached descriptor and return `NotFound`.
+        storage.delete(target_path).await?;
+        assert_eq!(storage.random_access_files.len(), 0);
+        let missing_err = storage
+            .get_slice(target_path, 0..4)
+            .await
+            .expect_err("deleted file must fail");
+        assert_eq!(missing_err.kind(), StorageErrorKind::NotFound);
 
         Ok(())
     }
