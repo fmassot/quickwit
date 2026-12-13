@@ -171,6 +171,19 @@ impl Storage for CountingStorage {
         Ok(())
     }
 
+    async fn get_slice_for_cache(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        cache: &feuer::Cache,
+    ) -> StorageResult<feuer::AlignedBuffer> {
+        self.start_read_request(path)?;
+        let num_bytes = range.len() as u64;
+        let buffer = self.inner.get_slice_for_cache(path, range, cache).await?;
+        self.counters.record_read(num_bytes);
+        Ok(buffer)
+    }
+
     async fn get_slice_stream(
         &self,
         path: &Path,

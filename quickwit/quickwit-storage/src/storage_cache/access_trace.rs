@@ -186,15 +186,16 @@ mod tests {
             .expect_uri()
             .return_const(Uri::for_test("ram://splits"));
         lower
-            .expect_get_slice_into()
+            .expect_get_slice_for_cache()
             .withf(|path, range, _| path == Path::new("object") && range == &(0..4))
             .times(1)
-            .returning(|_, _, buffer| {
-                buffer.copy_from_slice(b"data");
-                Ok(())
+            .returning(|_, range, cache| {
+                let mut buffer = cache.allocate_buffer(range.len())?;
+                buffer.as_mut().copy_from_slice(b"data");
+                Ok(buffer)
             });
         lower
-            .expect_get_slice_into()
+            .expect_get_slice_for_cache()
             .withf(|path, range, _| path == Path::new("error") && range == &(0..1))
             .times(1)
             .returning(|_, _, _| {

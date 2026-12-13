@@ -86,6 +86,17 @@ impl Storage for PrefixStorage {
             .await
     }
 
+    async fn get_slice_for_cache(
+        &self,
+        path: &Path,
+        range: Range<usize>,
+        cache: &feuer::Cache,
+    ) -> crate::StorageResult<feuer::AlignedBuffer> {
+        self.storage
+            .get_slice_for_cache(&self.prefix.join(path), range, cache)
+            .await
+    }
+
     async fn get_all(&self, path: &Path) -> crate::StorageResult<OwnedBytes> {
         self.storage.get_all(&self.prefix.join(path)).await
     }
