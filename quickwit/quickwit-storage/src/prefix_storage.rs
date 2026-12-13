@@ -100,6 +100,20 @@ impl Storage for PrefixStorage {
             .await
     }
 
+    fn supports_random_multi_range_reads(&self) -> bool {
+        self.storage.supports_random_multi_range_reads()
+    }
+
+    async fn get_multi_slices(
+        &self,
+        path: &Path,
+        ranges: &[Range<usize>],
+    ) -> crate::StorageResult<Vec<OwnedBytes>> {
+        self.storage
+            .get_multi_slices(&self.prefix.join(path), ranges)
+            .await
+    }
+
     async fn delete(&self, path: &Path) -> crate::StorageResult<()> {
         self.storage.delete(&self.prefix.join(path)).await
     }
