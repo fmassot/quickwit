@@ -617,6 +617,7 @@ impl QueryAstTransformer for WarmedHitsInjector {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn warm_single_automaton<A>(
     inv_idx: &tantivy::index::InvertedIndexReader,
     automaton: A,
@@ -1132,7 +1133,7 @@ async fn leaf_search_single_split(
     let downloaded_bytes_before_warmup = download_counters.snapshot().0;
     leaf_search_state_guard.set_state(SplitSearchState::WarmUp);
 
-    if collector.is_count_only()
+    if (collector.is_count_only() || single_bucket_histogram_plan.is_some())
         && let Some(terminfo_plan) =
             plan_terminfo_only_count(query.as_ref(), &searcher, &warmup_info)
     {
@@ -1214,7 +1215,10 @@ async fn leaf_search_single_split(
             wait_for_cpu_pool_microsecs: 0,
             cpu_search_microsecs: 0,
         };
-        let mut leaf_search_response = get_leaf_resp_from_count(outcome.matched_docs);
+        let mut leaf_search_response = match &single_bucket_histogram_plan {
+            Some(plan) => plan.build_leaf_response(outcome.matched_docs)?,
+            None => get_leaf_resp_from_count(outcome.matched_docs),
+        };
         leaf_search_response.resource_stats = Some(leaf_resource_stats_for_split(split_stats));
         ctx.searcher_context.leaf_search_cache.put(
             split,

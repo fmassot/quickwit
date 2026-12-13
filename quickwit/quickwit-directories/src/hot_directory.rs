@@ -412,6 +412,28 @@ impl FileHandle for FileSliceWithCache {
     ) -> BoxStream<'_, io::Result<OwnedBytes>> {
         self.underlying.stream_ranges(ranges)
     }
+
+    async fn warm_byte_ranges_async(&self, ranges: &[Range<usize>]) -> io::Result<()> {
+        let mut missing_ranges: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        for byte_range in ranges {
+            if byte_range.is_empty() {
+                continue;
+            }
+            if self
+                .static_cache
+                .try_read_bytes(byte_range.clone())
+                .is_none()
+            {
+                missing_ranges.push(byte_range.clone());
+            }
+        }
+        if missing_ranges.is_empty() {
+            return Ok(());
+        }
+        self.underlying
+            .warm_byte_ranges_async(&missing_ranges)
+            .await
+    }
 }
 
 impl fmt::Debug for FileSliceWithCache {

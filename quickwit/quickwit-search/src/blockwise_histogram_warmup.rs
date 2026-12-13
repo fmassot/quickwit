@@ -26,7 +26,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use futures::future::try_join_all;
 use quickwit_doc_mapper::FastFieldWarmupInfo;
 use quickwit_proto::search::SearchRequest;
 use tantivy::HasLen;
@@ -38,13 +37,8 @@ use crate::QuickwitAggregations;
 use crate::collector::QuickwitCollector;
 
 /// Adjacent straddling block byte ranges separated by at most one 4 KiB OS page are merged into a
-/// single read so contiguous pages do not emit separate storage GETs.
+/// single slice before streaming warmup into the split's ephemeral [`ByteRangeCache`].
 const COALESCE_MAX_GAP_BYTES: usize = 4 * 1024;
-
-/// Hard cap on the number of selective block-payload read requests emitted for a single fast-field
-/// column, keeping per-split storage GET counts safely below
-/// `DEFAULT_SPLIT_SEARCH_MAX_NUM_STORAGE_REQUESTS` (`200`).
-const MAX_SELECTIVE_BLOCK_RANGES: usize = 160;
 
 /// Identifies physical fast fields in `collector` whose ONLY consumer across the split search is
 /// one or more top-level leaf [`DateHistogramAggregationReq`]s without sub-aggregations.
@@ -170,21 +164,16 @@ pub(crate) async fn warm_up_fastfield_for_date_histograms(
         return Ok(());
     }
 
-    let coalesced_ranges = coalesce_ranges_with_cap(
-        &raw_ranges,
-        COALESCE_MAX_GAP_BYTES,
-        MAX_SELECTIVE_BLOCK_RANGES,
-    );
+    let coalesced_ranges = coalesce_sorted_ranges(&raw_ranges, COALESCE_MAX_GAP_BYTES);
     let total_coalesced_bytes: usize = coalesced_ranges.iter().map(Range::len).sum();
     if total_coalesced_bytes >= (column_len * 3) / 4 {
         column_slice.read_bytes_async().await?;
         return Ok(());
     }
 
-    let read_futures = coalesced_ranges
-        .into_iter()
-        .map(|byte_range| column_slice.read_bytes_slice_async(byte_range));
-    try_join_all(read_futures).await?;
+    column_slice
+        .warm_byte_ranges_async(&coalesced_ranges)
+        .await?;
     Ok(())
 }
 
@@ -203,27 +192,6 @@ fn field_paths_overlap(left: &str, right: &str) -> bool {
         return true;
     }
     false
-}
-
-/// Coalesces sorted non-decreasing byte ranges separated by at most `max_gap_bytes`, then raises
-/// the gap threshold if needed so the returned range list has at most `max_ranges` entries.
-fn coalesce_ranges_with_cap(
-    raw_ranges: &[Range<usize>],
-    max_gap_bytes: usize,
-    max_ranges: usize,
-) -> Vec<Range<usize>> {
-    let initial = coalesce_sorted_ranges(raw_ranges, max_gap_bytes);
-    if initial.len() <= max_ranges || max_ranges == 0 {
-        return initial;
-    }
-    let mut gaps: Vec<usize> = initial
-        .windows(2)
-        .map(|pair| pair[1].start.saturating_sub(pair[0].end))
-        .collect();
-    gaps.sort_unstable();
-    let num_gaps_to_merge = initial.len() - max_ranges;
-    let capped_gap = gaps[num_gaps_to_merge - 1];
-    coalesce_sorted_ranges(&initial, capped_gap)
 }
 
 fn coalesce_sorted_ranges(ranges: &[Range<usize>], max_gap_bytes: usize) -> Vec<Range<usize>> {
@@ -436,7 +404,6 @@ mod tests {
             .unwrap();
         let post_warmup_fast_reads = debug_dir
             .drain_read_operations()
-            .into_iter()
             .filter(|op| op.path.to_string_lossy().ends_with(".fast"))
             .count();
         assert_eq!(

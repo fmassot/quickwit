@@ -215,14 +215,12 @@ fn plan_single_date_histogram(
     }
     if let (Some(hard_bounds), Some(extended_bounds)) =
         (date_hist.hard_bounds, date_hist.extended_bounds)
-    {
-        if extended_bounds.min.is_nan()
+        && (extended_bounds.min.is_nan()
             || extended_bounds.max.is_nan()
             || extended_bounds.min < hard_bounds.min
-            || extended_bounds.max > hard_bounds.max
-        {
-            return None;
-        }
+            || extended_bounds.max > hard_bounds.max)
+    {
+        return None;
     }
 
     let interval_ns = (interval_ms as f64) * (NANOS_PER_MILLISECOND as f64);

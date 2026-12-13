@@ -184,6 +184,26 @@ impl<D: Directory> FileHandle for DebugProxyFileHandle<D> {
     ) -> BoxStream<'_, io::Result<OwnedBytes>> {
         self.underlying.stream_ranges(ranges)
     }
+
+    async fn warm_byte_ranges_async(&self, ranges: &[Range<usize>]) -> io::Result<()> {
+        let read_builders: Vec<(ReadOperationBuilder, usize)> = ranges
+            .iter()
+            .filter(|range| !range.is_empty())
+            .map(|range| {
+                (
+                    ReadOperationBuilder::new(&self.path).with_offset(range.start),
+                    range.len(),
+                )
+            })
+            .collect();
+        self.underlying.warm_byte_ranges_async(ranges).await?;
+        for (builder, num_bytes) in read_builders {
+            self.directory
+                .register_async(builder.terminate(num_bytes))
+                .await;
+        }
+        Ok(())
+    }
 }
 
 impl<D: Directory> fmt::Debug for DebugProxyFileHandle<D> {
