@@ -458,36 +458,37 @@ mod tests {
             .times(2)
             .returning(|_, _| Ok(Box::new(io::Cursor::new(b"ok".to_vec()))));
         let storage = DebouncedStorage::new(backend);
+        let stream_debouncer = storage.stream_debouncer.as_ref().unwrap();
 
         // Cancelling during the join window aborts `share_stream` and reclaims the entry.
         let mut cancelled = Box::pin(storage.get_slice_stream(Path::new("cancel"), 0..2));
         assert!(poll!(&mut cancelled).is_pending());
-        assert_eq!(storage.stream_debouncer.len(), 1);
+        assert_eq!(stream_debouncer.len(), 1);
         drop(cancelled);
         tokio::task::yield_now().await;
-        assert_eq!(storage.stream_debouncer.len(), 0);
+        assert_eq!(stream_debouncer.len(), 0);
 
         // Once the join window closes, the entry is removed even while the reader is still alive.
         let reader1 = storage
             .get_slice_stream(Path::new("same"), 0..2)
             .await
             .unwrap();
-        assert_eq!(storage.stream_debouncer.len(), 0);
+        assert_eq!(stream_debouncer.len(), 0);
 
         // Simulate a stale guard (old ID) dropping after a newer group registered for the same key.
         let mut second = Box::pin(storage.get_slice_stream(Path::new("same"), 0..2));
         assert!(poll!(&mut second).is_pending());
-        assert_eq!(storage.stream_debouncer.len(), 1);
+        assert_eq!(stream_debouncer.len(), 1);
         let stale_guard = StreamRemoveOnDrop {
-            inner: Arc::downgrade(&storage.stream_debouncer.inner),
+            inner: Arc::downgrade(&stream_debouncer.inner),
             key: (Path::new("same").to_owned(), 0..2),
             id: 0,
         };
         drop(stale_guard);
-        assert_eq!(storage.stream_debouncer.len(), 1);
+        assert_eq!(stream_debouncer.len(), 1);
 
         let reader2 = second.await.unwrap();
-        assert_eq!(storage.stream_debouncer.len(), 0);
+        assert_eq!(stream_debouncer.len(), 0);
         drop((reader1, reader2));
     }
 }
