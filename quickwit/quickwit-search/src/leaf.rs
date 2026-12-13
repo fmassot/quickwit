@@ -75,6 +75,9 @@ use crate::search_permit_provider::{
 };
 use crate::service::{SearcherContext, deserialize_doc_mapper};
 use crate::split_warmup_memory::SplitWarmupMemory;
+use crate::terminfo_count_warmup::{
+    TermInfoCountPlan, evaluate_terminfo_only_count, plan_terminfo_only_count,
+};
 use crate::{QuickwitAggregations, SearchError};
 
 /// Distributes items across batches using a greedy LPT (Longest Processing Time)
@@ -935,6 +938,110 @@ async fn leaf_search_single_split(
     let cache_bytes_before_warmup = byte_range_cache.get_num_bytes();
     let downloaded_bytes_before_warmup = download_counters.snapshot().0;
     leaf_search_state_guard.set_state(SplitSearchState::WarmUp);
+
+    if collector.is_count_only()
+        && let Some(terminfo_plan) =
+            plan_terminfo_only_count(query.as_ref(), &searcher, &warmup_info)
+    {
+        let Some(simplified_search_request) =
+            simplify_search_request(search_request, &split, &ctx.split_filter)
+        else {
+            search_permit.release_unused_memory();
+            search_permit.free_warmup_slot();
+            leaf_search_state_guard.set_state(SplitSearchState::PrunedBeforeWarmup);
+            return Ok(None);
+        };
+        let known_absent_in_cache = match terminfo_plan.term() {
+            Some(term) => matches!(
+                ctx.searcher_context
+                    .predicate_cache
+                    .get(split_id.clone(), term_absence_cache_key(term))
+                    .await,
+                Some((_segment_id, hits)) if hits.is_empty()
+            ),
+            None => false,
+        };
+        let record_absence = |term: &Term, segment_id: SegmentId| {
+            ctx.searcher_context.predicate_cache.put(
+                split_id.clone(),
+                term_absence_cache_key(term),
+                segment_id,
+                HitSet::empty(),
+                Duration::from_millis(10),
+            );
+        };
+        const BYTES_PER_MB: f64 = 1_000_000.0;
+        let warmup_span = info_span!(
+            "warmup",
+            downloaded_mb = tracing::field::Empty,
+            total_mb = tracing::field::Empty
+        );
+        let outcome = evaluate_terminfo_only_count(
+            &terminfo_plan,
+            &searcher,
+            known_absent_in_cache,
+            &record_absence,
+        )
+        .instrument(warmup_span.clone())
+        .await
+        .inspect_err(|_| {
+            leaf_search_state_guard.set_state(SplitSearchState::Error(SplitSearchErrorKind::Warmup))
+        })?;
+        warmup_span.record(
+            "downloaded_mb",
+            download_counters
+                .snapshot()
+                .0
+                .saturating_sub(downloaded_bytes_before_warmup) as f64
+                / BYTES_PER_MB,
+        );
+        warmup_span.record(
+            "total_mb",
+            byte_range_cache
+                .get_num_bytes()
+                .saturating_sub(cache_bytes_before_warmup) as f64
+                / BYTES_PER_MB,
+        );
+        let warmup_duration: Duration = warmup_start.elapsed();
+        let warmup_size = ByteSize(byte_range_cache.get_num_bytes());
+        LEAF_SEARCH_SINGLE_SPLIT_WARMUP_NUM_BYTES.observe(warmup_size.as_u64() as f64);
+        search_permit.release_unused_memory();
+        search_permit.free_warmup_slot();
+
+        let (download_num_bytes, download_num_requests) = download_counters.snapshot();
+        let split_stats = SplitResourceStats {
+            split_num_docs: split.num_docs,
+            matched_num_docs: outcome.matched_docs,
+            input_memory_bytes: warmup_size.as_u64(),
+            download_num_bytes,
+            download_num_requests,
+            wait_for_search_permit_microsecs: search_permit.wait_for_acquisition().as_micros()
+                as u64,
+            warmup_microsecs: warmup_duration.as_micros() as u64,
+            wait_for_cpu_pool_microsecs: 0,
+            cpu_search_microsecs: 0,
+        };
+        let mut leaf_search_response = get_leaf_resp_from_count(outcome.matched_docs);
+        leaf_search_response.resource_stats = Some(leaf_resource_stats_for_split(split_stats));
+        ctx.searcher_context.leaf_search_cache.put(
+            split,
+            simplified_search_request,
+            leaf_search_response.clone(),
+        );
+        let split_state = if matches!(terminfo_plan, TermInfoCountPlan::Positive(_))
+            && outcome.term_absent_in_split
+        {
+            if known_absent_in_cache {
+                SplitSearchState::PrunedBeforeWarmup
+            } else {
+                SplitSearchState::PrunedDuringWarmup
+            }
+        } else {
+            SplitSearchState::Success
+        };
+        leaf_search_state_guard.set_state(split_state);
+        return Ok(Some(leaf_search_response));
+    }
     // Negative cache: a split is provably empty for this query if any required term has
     // previously been proven absent here. Absence is an immutable, query- and
     // time-window-independent property of the split (see `term_absence_cache_key`), so the
