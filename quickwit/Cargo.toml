@@ -384,7 +384,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
-tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a", default-features = false, features = [
+tantivy = { git = "https://github.com/fmassot/tantivy/", rev = "fe9bf1016c87ed1d3a2336315d7ae7fc463cbe6a", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -393,7 +393,7 @@ tantivy = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037e
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/quickwit-oss/tantivy/", rev = "f2bc2d5037ed207f0a95a3b12d190d3ceeca251a" }
+tantivy-common = { git = "https://github.com/fmassot/tantivy/", rev = "fe9bf1016c87ed1d3a2336315d7ae7fc463cbe6a" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version
@@ -402,19 +402,6 @@ encoding_rs = "=0.8.35"
 
 [patch.crates-io]
 sasl2-sys = { git = "https://github.com/quickwit-oss/rust-sasl/", rev = "085a4c7" }
-
-# Local Tantivy combined branch `fmassot/perf-log-search-combined` (PR 4 + PR 6 + PR 7 + PR 8 + PR 12).
-[patch."https://github.com/quickwit-oss/tantivy/"]
-jitexpr = { path = "../../tantivy/jitexpr" }
-ownedbytes = { path = "../../tantivy/ownedbytes" }
-tantivy = { path = "../../tantivy" }
-tantivy-bitpacker = { path = "../../tantivy/bitpacker" }
-tantivy-columnar = { path = "../../tantivy/columnar" }
-tantivy-common = { path = "../../tantivy/common" }
-tantivy-query-grammar = { path = "../../tantivy/query-grammar" }
-tantivy-sstable = { path = "../../tantivy/sstable" }
-tantivy-stacker = { path = "../../tantivy/stacker" }
-tantivy-tokenizer-api = { path = "../../tantivy/tokenizer-api" }
 
 ## this patched version of tracing helps better understand what happens inside futures (when are
 ## they polled, how long does poll take...)
