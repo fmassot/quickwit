@@ -384,7 +384,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # This is the tip of tantivy main.
-tantivy = { git = "https://github.com/fmassot/tantivy/", rev = "df816a3edaa543c76e34c2fc62798d1086e92e71", default-features = false, features = [
+tantivy = { git = "https://github.com/fmassot/tantivy/", rev = "2df8a976220ff048b520ca1a5d127648a7f0dd5a", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -393,7 +393,7 @@ tantivy = { git = "https://github.com/fmassot/tantivy/", rev = "df816a3edaa543c7
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/fmassot/tantivy/", rev = "df816a3edaa543c76e34c2fc62798d1086e92e71" }
+tantivy-common = { git = "https://github.com/fmassot/tantivy/", rev = "2df8a976220ff048b520ca1a5d127648a7f0dd5a" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version

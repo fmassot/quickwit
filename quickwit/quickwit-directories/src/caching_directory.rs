@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use quickwit_storage::{ByteRangeCache, FileByteRangeCache};
 use tantivy::directory::error::OpenReadError;
@@ -232,6 +233,43 @@ impl FileHandle for CachingFileHandle {
         ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
     ) -> BoxStream<'_, io::Result<OwnedBytes>> {
         self.underlying_filehandle.stream_ranges(ranges)
+    }
+
+    async fn warm_byte_ranges_async(&self, ranges: &[Range<usize>]) -> io::Result<()> {
+        let mut missing_ranges: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        let mut total_missing_bytes: u64 = 0;
+        for byte_range in ranges {
+            if byte_range.is_empty() {
+                continue;
+            }
+            if self.cache.get_slice(byte_range.clone()).is_none() {
+                total_missing_bytes += byte_range.len() as u64;
+                missing_ranges.push(byte_range.clone());
+            }
+        }
+        if missing_ranges.is_empty() {
+            return Ok(());
+        }
+        let read_reservation = self
+            .memory_reserver
+            .reserve_memory(total_missing_bytes)
+            .await?;
+        let mut range_stream = self
+            .underlying_filehandle
+            .stream_ranges(Box::new(missing_ranges.clone().into_iter()));
+        let mut total_added_bytes: u64 = 0;
+        for expected_range in missing_ranges {
+            let Some(chunk_result) = range_stream.next().await else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "underlying stream_ranges ended before yielding all requested ranges",
+                ));
+            };
+            let chunk = chunk_result?;
+            total_added_bytes += self.cache.put_slice(expected_range, chunk);
+        }
+        read_reservation.keep(total_added_bytes);
+        Ok(())
     }
 }
 
